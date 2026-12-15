@@ -1,0 +1,5 @@
+mode: base
+prompt_template: |-
+  Calculate {expression}.
+  Work through parentheses and the order of operations step by step.
+  End your response with a separate line in the format FINAL: <integer>.

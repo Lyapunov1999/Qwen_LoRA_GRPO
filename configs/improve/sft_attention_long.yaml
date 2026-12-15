@@ -1,0 +1,9 @@
+mode: sft
+sft:
+  num_train_epochs: 8
+  learning_rate: 0.0001
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 1
+  lr_scheduler_type: constant_with_warmup
+  warmup_ratio: 0.02
+  evaluate_epochs: [5]

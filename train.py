@@ -11,7 +11,7 @@ from importlib.metadata import distributions, version
 from pathlib import Path
 from time import perf_counter
 
-from data import DATA_DIR, DEFAULT_PROMPT_TEMPLATE, load_split, training_dataset, validate_prompt_template
+from data import DATA_DIR, DEFAULT_PROMPT_TEMPLATE, load_split, split_development, training_dataset, validate_prompt_template
 from rewards import reward_functions, reward_weights
 
 
@@ -23,14 +23,14 @@ DEFAULTS = {
     "eval_batch_size": 8,
     "lora": {
         "r": 8, "lora_alpha": 16, "lora_dropout": 0.0,
-        "target_modules": ["q_proj", "v_proj"], "bias": "none", "rank_pattern": {},
+        "target_modules": ["q_proj", "v_proj"], "bias": "none", "rank_pattern": {}, "alpha_pattern": {},
     },
     "sft": {
         "learning_rate": 1e-4, "num_train_epochs": 1, "max_steps": -1,
         "per_device_train_batch_size": 4, "gradient_accumulation_steps": 4,
         "max_length": 256, "weight_decay": 0.0, "warmup_ratio": 0.03,
         "lr_scheduler_type": "cosine", "logging_steps": 10,
-        "gradient_checkpointing": False, "seed": None,
+        "gradient_checkpointing": False, "seed": None, "evaluate_epochs": [],
     },
     "grpo": {
         "learning_rate": 5e-6, "num_train_epochs": 1, "max_steps": -1,
@@ -41,7 +41,7 @@ DEFAULTS = {
         "warmup_ratio": 0.03, "lr_scheduler_type": "cosine", "weight_decay": 0.0,
         "logging_steps": 10, "gradient_checkpointing": False, "seed": None,
         "steps_per_generation": None, "generation_batch_size": None,
-        "reward": "baseline", "curriculum": None,
+        "reward": "baseline", "curriculum": None, "top_k": None, "epsilon_high": None,
     },
 }
 MODES = {"base": (), "sft": ("sft",), "grpo": ("grpo",), "sft_grpo": ("sft", "grpo")}
@@ -78,12 +78,13 @@ def read_config(path, smoke):
     return config
 
 
-def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
+def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke, development, evaluate_epoch):
     import torch
     from transformers import TrainerCallback, set_seed
     from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
     from model import check_trainable_parameters, is_lora_parameter
+    from telemetry import lora_update_norms, rollout_group_rewards, snapshot_lora_parameters
 
     class CheckGradients(TrainerCallback):
         checked = False
@@ -96,12 +97,19 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
                 raise RuntimeError(f"{stage}: expected gradients on LoRA weights and no other weights")
             self.checked = True
 
+    class EvaluateEpoch(TrainerCallback):
+        def on_epoch_end(self, args, state, control, **kwargs):
+            epoch = round(state.epoch)
+            if epoch in evaluation_epochs and abs(state.epoch - epoch) < 1e-6:
+                evaluate_epoch(epoch)
+
     stage_dir = run_dir / stage
     settings = config[stage].copy()
     curriculum = settings.pop("curriculum", None)
     reward = settings.pop("reward", None)
+    evaluation_epochs = settings.pop("evaluate_epochs", [])
     dataset = training_dataset(data_dir, stage, config["prompt_template"],
-                               limit=12 if smoke else None, curriculum=curriculum)
+                               limit=12 if smoke else None, curriculum=curriculum, development=development)
     gradient_check = CheckGradients()
     precision = config["precision"]
     common = {
@@ -113,7 +121,7 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
     }
     trainer_inputs = {
         "model": model, "processing_class": tokenizer, "train_dataset": dataset,
-        "callbacks": [gradient_check],
+        "callbacks": [gradient_check, EvaluateEpoch()] if evaluation_epochs and not smoke else [gradient_check],
     }
     # Reset RNG for each stage without reinitializing or reloading the policy.
     set_seed(settings["seed"])
@@ -121,12 +129,15 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
         args = SFTConfig(**common, **settings, completion_only_loss=True)
         trainer = SFTTrainer(**trainer_inputs, args=args)
     else:
-        args = GRPOConfig(**common, **settings, reward_weights=reward_weights(reward),
-                          shuffle_dataset=curriculum is None, use_vllm=False,
+        functions = reward_functions(reward)
+        diagnostics = rollout_group_rewards(settings["num_generations"], functions[0])
+        args = GRPOConfig(**common, **settings,
+                          reward_weights=reward_weights(reward) + [0.0] * len(diagnostics),
+                          shuffle_dataset=curriculum in (None, "medium_focus", "hard_focus"), use_vllm=False,
                           remove_unused_columns=False)
         if len(dataset) < args.generation_batch_size // args.num_generations:
             raise ValueError("GRPO needs at least one full generation batch of training prompts")
-        trainer = GRPOTrainer(**trainer_inputs, args=args, reward_funcs=reward_functions(reward))
+        trainer = GRPOTrainer(**trainer_inputs, args=args, reward_funcs=functions + diagnostics)
     if trainer.model is not model:
         raise RuntimeError("Trainer unexpectedly replaced the existing adapter")
     count = check_trainable_parameters(model, expect_adapter=True)
@@ -136,6 +147,7 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
         json.dump(args.to_dict(), handle, indent=2)
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
+    before = snapshot_lora_parameters(model)
     started = perf_counter()
     result = trainer.train()
     if not gradient_check.checked or result.global_step == 0:
@@ -148,6 +160,7 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke):
         "trainable_parameters": count, "gradient_check_passed": gradient_check.checked,
         "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None,
     }
+    summary.update(lora_update_norms(model, before))
     trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
     trainer.accelerator.free_memory()
     del trainer
@@ -163,6 +176,8 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--output-dir", type=Path, help="New directory for this experiment.")
     parser.add_argument("--smoke", action="store_true", help="One step per stage and two validation rows per difficulty.")
+    parser.add_argument("--dev", action="store_true", help="Screen on 120 held-out training rows instead of validation.")
+    parser.add_argument("--warm-start-adapter", type=Path, help="Start sft_grpo at GRPO from a completed SFT-only checkpoint.")
     cli = parser.parse_args()
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         parser.error("Run directly on one process and one device.")
@@ -171,13 +186,45 @@ def main():
     import yaml
     from transformers import set_seed
 
-    from evaluate import evaluate_model
+    from evaluate import evaluate_model, read_adapter_run_config
     from model import MODEL_ID, attach_adapter, check_trainable_parameters, load_model, resolve_precision
 
     config = read_config(cli.config, cli.smoke)
     config["precision"] = resolve_precision(config["precision"])
     stages = MODES[config["mode"]]
-    validation = load_split(cli.data_dir, "validation")
+    source = None
+    if cli.warm_start_adapter:
+        if config["mode"] != "sft_grpo":
+            parser.error("--warm-start-adapter requires mode: sft_grpo")
+        source = cli.warm_start_adapter.resolve()
+        source_config = read_adapter_run_config(source)
+        source_metadata = next(
+            (parent / "metadata.json" for parent in source.parents if (parent / "metadata.json").is_file()),
+            None,
+        )
+        if source_metadata is None:
+            parser.error("Warm start requires a checkpoint with experiment metadata")
+        prior = json.loads(source_metadata.read_text(encoding="utf-8"))
+        if (
+            prior.get("mode") != "sft" or prior.get("status") != "completed"
+            or prior.get("smoke") or bool(prior.get("development")) != cli.dev
+            or source_config["prompt_template"] != config["prompt_template"]
+        ):
+            parser.error("Warm start requires completed SFT with the same prompt and development setting")
+        if config["model_revision"] not in (None, source_config["model_revision"]):
+            parser.error("Warm start must use the same pretrained model revision")
+        with (cli.data_dir / "train.csv").open("rb") as handle:
+            if prior.get("data_sha256", {}).get("train") != file_digest(handle, "sha256").hexdigest():
+                parser.error("Warm start must use the same supplied training CSV")
+        config["model_revision"] = source_config["model_revision"]
+        config["lora"] = source_config["lora"]
+        config["sft"] = source_config["sft"]
+        stages = ("grpo",)
+    evaluation_name = "development" if cli.dev else "validation"
+    if cli.dev:
+        _, validation = split_development(load_split(cli.data_dir, "train"))
+    else:
+        validation = load_split(cli.data_dir, "validation")
     if cli.smoke:
         validation = validation.groupby("difficulty", sort=False).head(2)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -186,6 +233,8 @@ def main():
     metadata_path = run_dir / "metadata.json"
     metadata = {
         "status": "running", "model": MODEL_ID, "mode": config["mode"], "smoke": cli.smoke,
+        "development": cli.dev, "evaluation_split": evaluation_name,
+        "warm_start_adapter": str(source) if source else None,
         "grpo_completed": False, "stages": {}, "python": platform.python_version(),
         "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "CPU",
         "cuda": torch.version.cuda, "data_dir": str(cli.data_dir.resolve()),
@@ -195,7 +244,7 @@ def main():
         ),
     }
     metadata["data_sha256"] = {}
-    for split in (("train", "validation") if stages else ("validation",)):
+    for split in (("train",) if cli.dev else ("train", "validation") if stages else ("validation",)):
         with (cli.data_dir / f"{split}.csv").open("rb") as handle:
             metadata["data_sha256"][split] = file_digest(handle, "sha256").hexdigest()
     packages = sorted({package.metadata["Name"].lower() for package in distributions() if package.metadata["Name"]})
@@ -203,26 +252,36 @@ def main():
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     try:
         set_seed(config["seed"])
-        model, tokenizer = load_model(config["precision"], revision=config["model_revision"])
+        model, tokenizer = load_model(config["precision"], source, trainable=source is not None,
+                                      revision=config["model_revision"])
         config["model_revision"] = model.config._commit_hash or config["model_revision"]
         (run_dir / "resolved_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-        if stages:
+        if stages and source is None:
             model = attach_adapter(model, config["lora"])
         model.to("cuda" if torch.cuda.is_available() else "cpu")
         metadata["trainable_parameters"] = check_trainable_parameters(model, expect_adapter=bool(stages))
         print(f"Trainable parameters: {metadata['trainable_parameters']:,}", flush=True)
 
+        def evaluate_checkpoint(name):
+            return evaluate_model(model, tokenizer, validation, output_dir=run_dir / name,
+                                  prompt_template=config["prompt_template"], batch_size=config["eval_batch_size"])
+
+        def evaluate_epoch(epoch):
+            model.save_pretrained(run_dir / "sft" / f"epoch_{epoch}", save_embedding_layers=False)
+            evaluate_checkpoint(f"{evaluation_name}_epoch_{epoch}")
+
+        if source is not None:
+            evaluate_checkpoint(f"{evaluation_name}_sft")
         for stage in stages:
-            metadata["stages"][stage] = run_stage(stage, model, tokenizer, config, cli.data_dir, run_dir, cli.smoke)
+            metadata["stages"][stage] = run_stage(stage, model, tokenizer, config, cli.data_dir, run_dir,
+                                                   cli.smoke, cli.dev, evaluate_epoch)
             metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
             if stage == "sft" and "grpo" in stages:
                 model.save_pretrained(run_dir / "sft_adapter", save_embedding_layers=False)
-                evaluate_model(model, tokenizer, validation, output_dir=run_dir / "validation_sft",
-                               prompt_template=config["prompt_template"], batch_size=config["eval_batch_size"])
+                evaluate_checkpoint(f"{evaluation_name}_sft")
         if stages:
             model.save_pretrained(run_dir / "final_adapter", save_embedding_layers=False)
-        evaluate_model(model, tokenizer, validation, output_dir=run_dir / "validation",
-                       prompt_template=config["prompt_template"], batch_size=config["eval_batch_size"])
+        evaluate_checkpoint(evaluation_name)
         metadata["status"] = "completed"
         metadata["grpo_completed"] = "grpo" in stages
     except (Exception, KeyboardInterrupt) as error:

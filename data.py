@@ -93,12 +93,19 @@ def load_submission_template(data_dir: str | Path, test):
     return template
 
 
+def split_development(rows):
+    """Hold out the same 40 supplied training examples per difficulty for screening."""
+    development = rows.groupby("difficulty", sort=False).sample(n=40, random_state=103)
+    return rows.drop(development.index), development.sort_index()
+
+
 def training_dataset(
     data_dir: str | Path,
     stage: str,
     template: str = DEFAULT_PROMPT_TEMPLATE,
     limit: int | None = None,
     curriculum: str | None = None,
+    development: bool = False,
 ):
     """Build native TRL examples from the training CSV only."""
     from datasets import Dataset
@@ -106,11 +113,19 @@ def training_dataset(
     if stage not in {"sft", "grpo"}:
         raise ValueError(f"Unknown training stage: {stage!r}")
     rows = load_split(data_dir, "train")
+    if development:
+        rows, _ = split_development(rows)
     if limit is not None:
         if not 1 <= limit <= len(rows):
             raise ValueError(f"Training limit must be between 1 and {len(rows)}")
         rows = rows.iloc[:limit]
-    if curriculum is not None:
+    if curriculum in {"medium_focus", "hard_focus"} and stage == "grpo":
+        import pandas as pd
+
+        # Keep every row; one extra copy raises the chosen difficulty to one half.
+        difficulty = curriculum.removesuffix("_focus")
+        rows = pd.concat([rows, rows[rows["difficulty"].eq(difficulty)]], ignore_index=True)
+    elif curriculum is not None:
         orders = {"easy_to_hard": DIFFICULTIES, "hard_to_easy": DIFFICULTIES[::-1]}
         if stage != "grpo" or curriculum not in orders:
             raise ValueError(f"Unsupported {stage} curriculum: {curriculum!r}")

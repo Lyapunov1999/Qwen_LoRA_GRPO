@@ -57,8 +57,9 @@ def main():
         or metadata.get("mode") != config.get("mode")
         or metadata.get("grpo_completed") is not True
         or metadata.get("smoke") is not False
+        or metadata.get("development", False)
     ):
-        parser.error("The submission adapter must have completed GRPO outside smoke mode.")
+        parser.error("The submission adapter must have completed GRPO outside smoke and development modes.")
 
     import torch
 

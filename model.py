@@ -57,6 +57,8 @@ def load_model(precision="auto", adapter=None, *, trainable=False, revision=None
     precision = resolve_precision(precision)
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[precision]
     revision = revision or MODEL_REVISION
+    if revision != MODEL_REVISION:
+        raise ValueError(f"Competition runs require the pinned base revision {MODEL_REVISION}")
     model = AutoModelForCausalLM.from_pretrained(MODEL_ID, revision=revision, dtype=dtype)
     model.requires_grad_(False)
     # Use the commit resolved for the weights for the corresponding tokenizer, too.

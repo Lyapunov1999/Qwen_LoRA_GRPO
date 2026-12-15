@@ -1,0 +1,15 @@
+mode: sft
+lora:
+  r: 4
+  lora_alpha: 8
+  target_modules: [q_proj, v_proj, gate_proj, up_proj]
+  rank_pattern: {gate_proj: 1, up_proj: 1}
+  alpha_pattern: {gate_proj: 2, up_proj: 2}
+sft:
+  num_train_epochs: 3
+  learning_rate: 0.0002
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 1
+  lr_scheduler_type: constant_with_warmup
+  warmup_ratio: 0.02
+  evaluate_epochs: [1]
