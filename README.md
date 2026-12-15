@@ -153,3 +153,31 @@ python plot.py --experiment outputs/sft_grpo outputs/improve/full_sft_attention 
 ### Rules evidence
 
 The supplied CSVs contain 1,800 training, 300 validation, and 600 test examples, balanced by difficulty. The pipeline enforces the brief's pinned base and 1,000,000-trainable-parameter cap, restricts training to the supplied training CSV, uses one greedy completion of at most 128 new tokens per test ID, follows the supplied two-column template, and rejects submission checkpoints without completed GRPO or from development runs. The official competition rules, handout, and starter notebook for these CSVs were not supplied in this checkout, so the parser's strict single terminal `FINAL: <signed integer>` convention is interpreted from the brief, and the invalid fallback `-999999` comes from the sample template rather than an independently verified handout.
+
+## Round 3: checkpoints, fit diagnostics, and controlled sweeps
+
+See the [round-three report](reports/ROUND3_RESULTS.md) for the controlled development results and formal validation, and the [historical fit and error audit](reports/ROUND3_DIAGNOSTICS.md) for all 1,800 training predictions per historical checkpoint, arithmetic-shape breakdowns, the native SFT mask audit, and effective LoRA updates.
+
+```sh
+python evaluate.py --adapter outputs/improve/full_sft_attention/sft/epoch_3 --split train --out-dir outputs/round3/diagnostics/train_round2_sft_e3
+python run_round3.py sft_r14_dev --stage sft --rank 14
+python explore.py --adapter outputs/round3/sft_r14_dev/best_adapter --split development --group-sizes 4 8 16 32 --sampling 1.0:0.95 0.7:0.9 --batch-size 4 --out-dir outputs/round3/sampling/r14
+python run_round3.py grpo_r14_dev --stage grpo --warm-start-adapter outputs/round3/sft_r14_dev/best_adapter
+python plot_round3.py --root outputs/round3
+```
+
+The launcher makes a uniquely named YAML for each run. Use `--set learning_rate=0.0002` for a stage-level override, `--set lora.r=7` for a LoRA setting, or `--set run.train_eval_per_difficulty=-1` to evaluate the entire optimization set. `--formal` trains on all supplied training data without checkpoint-by-checkpoint selection on official validation; set epochs or GRPO steps from the development results first. Training accuracy in checkpoint history is a fixed stratified sample by default in the round-three configs, not whole-set accuracy.
+
+Every SFT epoch and each GRPO checkpoint interval writes native `checkpoint-N` directories with model adapter, optimizer, scheduler, Trainer, and RNG state. SFT can also set `checkpoint_steps: 50`; GRPO defaults to 40 steps. The per-stage `checkpoint_history.json` records checkpoint metrics and cumulative costs; `final_adapter` is always the last weights, and `best_adapter` is a copy of the highest-accuracy held-out checkpoint (earliest tie), or the final checkpoint if periodic scoring is disabled. GRPO warm starts and submissions use a fixed answer parser and never pass validation/test labels to training. To resume an interrupted run from its latest complete checkpoint, use the original arguments, including the same `--dev` and warm-start adapter if applicable:
+
+```sh
+python train.py --config outputs/round3/sft_r14_dev/original_config.yaml --dev --output-dir outputs/round3/sft_r14_dev --resume-from-checkpoint outputs/round3/sft_r14_dev/sft/checkpoint-105
+```
+
+This example assumes the run is incomplete and step 105 is the latest complete checkpoint. Resume preserves the original scheduler horizon and uses TRL's saved rollout state where applicable. Do not treat a longer run's intermediate checkpoint as equivalent to an independent short run with a different warmup or decay horizon. An eligible GRPO `best_adapter` can be submitted only when it matches the recorded GRPO checkpoint byte for byte; the `final_adapter` CLI continues to work as before.
+
+Round three's selected eligible checkpoint reached **60.67%** on official validation (Easy / Medium / Hard: 100% / 72% / 10%). It was the seed-42 GRPO step-120 checkpoint from a secondary stopping-point comparison. The predeclared three-seed, 240-step comparison averaged **58.44% both before and after GRPO**. Rebuild the selected submission with:
+
+```sh
+python submit.py --adapter outputs/round3/formal_grpo_s42/best_adapter --output outputs/round3/submission.csv
+```

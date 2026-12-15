@@ -13,6 +13,7 @@ from data import (
     load_split,
     make_prompt,
     parse_final_answer,
+    split_development,
 )
 
 
@@ -151,6 +152,10 @@ def main():
     source.add_argument("--base-model", action="store_true")
     source.add_argument("--adapter", type=Path)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument(
+        "--split", choices=("train", "train_fit", "development", "validation"), default="validation",
+        help="train_fit excludes the fixed development holdout; test is not scored.",
+    )
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--batch-size", type=int, help="Defaults to the recorded evaluation batch size, or 8.")
     args = parser.parse_args()
@@ -159,7 +164,11 @@ def main():
 
     from model import load_model
 
-    frame = load_split(args.data_dir, "validation")
+    csv_split = "validation" if args.split == "validation" else "train"
+    frame = load_split(args.data_dir, csv_split)
+    if args.split in {"train_fit", "development"}:
+        fit, development = split_development(frame)
+        frame = fit if args.split == "train_fit" else development
     config = read_adapter_run_config(args.adapter) if args.adapter else {}
     batch_size = args.batch_size if args.batch_size is not None else config.get("eval_batch_size", 8)
     model, tokenizer = load_model(
@@ -167,6 +176,8 @@ def main():
     )
     model.to("cuda" if torch.cuda.is_available() else "cpu")
     default_out = args.adapter.parent / f"{args.adapter.name}_evaluation" if args.adapter else Path("outputs/base_eval")
+    if args.split != "validation":
+        default_out = default_out.with_name(f"{default_out.name}_{args.split}")
     metrics = evaluate_model(
         model,
         tokenizer,

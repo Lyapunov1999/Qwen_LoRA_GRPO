@@ -86,6 +86,7 @@ def main():
     rewards = []
     informative_groups = []
     zero_reward_std = []
+    reward_dispersion = []
     rollout_rates = []
     sft_losses = []
     splits = ("development", "validation")
@@ -98,6 +99,7 @@ def main():
         grpo_history = read_json(experiment / "grpo" / "history.json", [])
         if grpo_history:
             rewards.append((label, grpo_history, "reward", color, "-"))
+            reward_dispersion.append((label, grpo_history, "reward_std", color, "-"))
             if any(exact_informative_metric in row for row in grpo_history):
                 informative_groups.append((label, grpo_history, exact_informative_metric, color, "-"))
             else:
@@ -128,6 +130,7 @@ def main():
 
     panels = [
         ("Mean GRPO reward", "GRPO optimizer step", "Run-specific reward", rewards, False),
+        ("GRPO reward dispersion", "GRPO optimizer step", "Native reward standard deviation", reward_dispersion, False),
         ("Informative GRPO groups", "GRPO optimizer step", "Groups with distinct rewards", informative_groups, True),
         ("Zero reward dispersion", "GRPO optimizer step\nBatch scaling uses batch-wide dispersion.",
          "Zero standard deviation", zero_reward_std, True),

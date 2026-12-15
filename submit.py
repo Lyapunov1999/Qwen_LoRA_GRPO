@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from hashlib import file_digest
 from pathlib import Path
 
 from data import DATA_DIR, SPLIT_SIZES, load_split, load_submission_template
@@ -45,8 +46,8 @@ def main():
     adapter = args.adapter.resolve()
     metadata_path = adapter.parent / "metadata.json"
     config_path = adapter.parent / "resolved_config.yaml"
-    if adapter.name != "final_adapter" or not metadata_path.is_file() or not config_path.is_file():
-        parser.error("Use a final_adapter from a completed experiment with metadata and its resolved configuration.")
+    if adapter.name not in {"final_adapter", "best_adapter"} or not metadata_path.is_file() or not config_path.is_file():
+        parser.error("Use a final_adapter or best_adapter from a completed experiment with its resolved configuration.")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     config = read_adapter_run_config(adapter)
     batch_size = args.batch_size if args.batch_size is not None else config.get("eval_batch_size", 8)
@@ -60,6 +61,19 @@ def main():
         or metadata.get("development", False)
     ):
         parser.error("The submission adapter must have completed GRPO outside smoke and development modes.")
+    if adapter.name == "best_adapter":
+        best = metadata.get("stages", {}).get("grpo", {}).get("best_checkpoint")
+        if not best:
+            parser.error("No best GRPO checkpoint was recorded for this experiment.")
+        source = (adapter.parent / best).resolve()
+        if not source.is_relative_to(adapter.parent / "grpo"):
+            parser.error("The recorded best checkpoint must belong to this run's GRPO stage.")
+        for name in ("adapter_config.json", "adapter_model.safetensors"):
+            if not (source / name).is_file() or not (adapter / name).is_file():
+                parser.error("The best adapter and its recorded source must both be present.")
+            with (source / name).open("rb") as expected, (adapter / name).open("rb") as actual:
+                if file_digest(expected, "sha256").digest() != file_digest(actual, "sha256").digest():
+                    parser.error("The best adapter does not match its recorded GRPO checkpoint.")
 
     import torch
 

@@ -84,10 +84,12 @@ def weighted_grpo_metrics(path, config):
     return values
 
 
-def paired_result(before, after):
+def paired_result(before, after, difficulty=None):
     def load(path):
         with (path / "predictions.csv").open(newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
+        if difficulty is not None:
+            rows = [row for row in rows if row["difficulty"] == difficulty]
         indexed = {row["id"]: row for row in rows}
         if len(rows) != len(indexed):
             raise ValueError(f"Duplicate prediction IDs in {path}")
@@ -117,7 +119,8 @@ def paired_result(before, after):
 
 def read_run(run):
     metadata = read_json(run / "metadata.json")
-    config = yaml.safe_load((run / "resolved_config.yaml").read_text(encoding="utf-8"))
+    config_path = run / "resolved_config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
     split = metadata.get("evaluation_split", "development" if metadata.get("development") else "validation")
     metrics_pattern = re.compile(rf"{re.escape(split)}(?:_sft|_epoch_([0-9]+))?")
     checkpoints = []
@@ -132,12 +135,33 @@ def read_run(run):
             kind, adapter = "pre_grpo", Path(metadata.get("warm_start_adapter") or run / "sft_adapter")
         else:
             kind, adapter = "final", run / "final_adapter"
-        checkpoints.append((kind, epoch, folder, adapter if adapter.is_dir() else None))
+        stage = "grpo" if kind == "final" and mode_has_grpo(metadata) else "sft"
+        if metadata["mode"] == "base":
+            stage = "base"
+        checkpoints.append((kind, epoch, folder, adapter if adapter.is_dir() else None, stage, {}))
+    for stage in ("sft", "grpo"):
+        history = run / stage / "checkpoint_history.json"
+        if history.is_file():
+            records = read_json(history)
+            for record in records:
+                adapter = run / record["adapter"]
+                folder = run / stage / "checkpoint_evaluations" / f"step_{record['step']}"
+                checkpoints.append(("step", record.get("epoch"), folder, adapter, stage, record))
+            if records:
+                for index, entry in enumerate(checkpoints):
+                    if entry[0] == "final" and entry[4] == stage:
+                        checkpoints[index] = (*entry[:-1], records[-1])
     if not checkpoints:
-        raise ValueError(f"No saved {split} metrics in {run}")
-    kind_order = {"epoch": 0, "pre_grpo": 1, "final": 2}
-    checkpoints.sort(key=lambda checkpoint: (kind_order[checkpoint[0]], checkpoint[1] or 0))
+        if metadata.get("status") == "completed":
+            raise ValueError(f"No saved {split} metrics in {run}")
+        checkpoints.append(("not_scored", None, None, None, metadata["mode"], {}))
+    kind_order = {"epoch": 0, "pre_grpo": 1, "step": 2, "final": 3, "not_scored": 4}
+    checkpoints.sort(key=lambda checkpoint: (kind_order[checkpoint[0]], checkpoint[4], checkpoint[1] or 0))
     return run, metadata, config, split, checkpoints
+
+
+def mode_has_grpo(metadata):
+    return metadata["mode"] in {"grpo", "sft_grpo"}
 
 
 def evaluation_protocol(metadata, config, split):
@@ -155,6 +179,45 @@ def stage_epoch(run, stage, summary):
     return None
 
 
+def warm_start_summary(metadata):
+    source = metadata.get("warm_start_adapter")
+    if not source:
+        return {}
+    adapter = Path(source)
+    for parent in adapter.parents:
+        metadata_path = parent / "metadata.json"
+        if metadata_path.is_file():
+            summary = read_json(metadata_path).get("stages", {}).get("sft", {})
+            history_path = parent / "sft" / "checkpoint_history.json"
+            if history_path.is_file():
+                history = read_json(history_path)
+                checkpoint = adapter
+                if adapter.name == "best_adapter" and summary.get("best_checkpoint"):
+                    checkpoint = parent / summary["best_checkpoint"]
+                row = next((row for row in history if parent / row["adapter"] == checkpoint), None)
+                if row:
+                    return {"steps": row["step"], "epoch": row["epoch"]}
+            if adapter.name == "final_adapter":
+                return summary
+            if match := re.fullmatch(r"epoch_([0-9]+)", adapter.name):
+                epoch = int(match[1])
+                return {"epoch": epoch, "steps": epoch_checkpoint_step(parent, summary, epoch)}
+            return {}
+    return {}
+
+
+def epoch_checkpoint_step(run, summary, epoch):
+    history_path = run / "sft" / "history.json"
+    if history_path.is_file():
+        for row in read_json(history_path):
+            if row.get("epoch") == epoch and "step" in row:
+                return row["step"]
+    total_epochs, total_steps = summary.get("epoch"), summary.get("steps")
+    if total_epochs and total_steps and total_steps % total_epochs == 0:
+        return int(total_steps / total_epochs * epoch)
+    return None
+
+
 def comparison_rows(runs):
     base_by_protocol = {}
     for _, metadata, config, split, checkpoints in runs:
@@ -165,18 +228,33 @@ def comparison_rows(runs):
         stages = metadata.get("stages", {})
         mode = metadata["mode"]
         grpo = weighted_grpo_metrics(run / "grpo" / "history.json", config)
-        before_grpo = next((folder for kind, _, folder, _ in checkpoints if kind == "pre_grpo"), None)
+        sft_summary = stages.get("sft") or warm_start_summary(metadata)
+        before_grpo = next((entry[2] for entry in checkpoints if entry[0] == "pre_grpo"), None)
         protocol = evaluation_protocol(metadata, config, split)
-        for kind, epoch, folder, adapter in checkpoints:
-            stage = ("grpo" if mode in {"grpo", "sft_grpo"} else mode) if kind == "final" else "sft"
-            metrics = read_json(folder / "metrics.json")
+        for kind, epoch, folder, adapter, stage, record in checkpoints:
+            metrics = read_json(folder / "metrics.json") if folder and (folder / "metrics.json").is_file() else {}
+            train_metrics = record.get("train", {})
+            full_train = run / "training_full" / "metrics.json"
+            if kind == "final" and full_train.is_file():
+                train_metrics = read_json(full_train)
             summary = stages.get(stage, {})
             invalid = metrics.get("invalid_predictions")
             if epoch is None:
-                epoch = stage_epoch(run, stage, summary)
+                epoch = sft_summary.get("epoch") if kind == "pre_grpo" else stage_epoch(run, stage, summary)
                 if epoch is None and kind == "pre_grpo" and adapter:
                     if match := re.fullmatch(r"epoch_([0-9]+)", adapter.name):
                         epoch = int(match[1])
+            sft, grpo_args, lora = (config.get(key, {}) for key in ("sft", "grpo", "lora"))
+            best_checkpoint = summary.get("best_checkpoint")
+            evaluated_adapter = run / record["adapter"] if record else adapter
+            stage_record = record or summary
+            reported_sft_epoch = sft_summary.get("epoch")
+            reported_sft_steps = sft_summary.get("steps")
+            if stage == "sft" and record:
+                reported_sft_epoch, reported_sft_steps = record["epoch"], record["step"]
+            elif kind == "epoch":
+                reported_sft_epoch = epoch
+                reported_sft_steps = epoch_checkpoint_step(run, sft_summary, epoch)
             result = {
                 "run": run.name,
                 "run_dir": str(run),
@@ -185,32 +263,75 @@ def comparison_rows(runs):
                 "split": split,
                 "smoke": metadata.get("smoke", False),
                 "checkpoint_kind": kind,
+                "stage": stage,
+                "checkpoint_step": record.get("step", reported_sft_steps if stage == "sft" else summary.get("steps")),
+                "is_best_checkpoint": bool(best_checkpoint and evaluated_adapter == run / best_checkpoint),
                 "epoch": epoch,
                 "checkpoint": str(adapter) if adapter else None,
-                "metrics_dir": str(folder),
+                "metrics_dir": str(folder) if metrics else None,
                 "seed": config.get("seed"),
                 "stage_seed": config.get(stage, {}).get("seed"),
                 "trainable_parameters": metadata.get("trainable_parameters"),
-                "examples": metrics["examples"],
+                "examples": metrics.get("examples"),
                 "accuracy": metrics.get("accuracy"),
                 **{name + "_accuracy": metrics.get("accuracy_by_difficulty", {}).get(name) for name in DIFFICULTIES},
                 "invalid_predictions": invalid,
-                "invalid_rate": invalid / metrics["examples"] if invalid is not None and metrics["examples"] else None,
+                "invalid_rate": invalid / metrics["examples"] if invalid is not None and metrics.get("examples") else None,
                 "format_compliance_rate": metrics.get("format_compliance_rate"),
                 "average_completion_tokens": metrics.get("average_completion_tokens"),
                 "inference_seconds": metrics.get("inference_seconds"),
                 "stage_training_seconds": summary.get("training_seconds"),
-                "stage_peak_cuda_allocated_bytes": summary.get("peak_cuda_allocated_bytes"),
+                "stage_peak_cuda_allocated_bytes": stage_record.get("peak_cuda_allocated_bytes"),
                 "stage_steps": summary.get("steps"),
                 "lora_update_l2": summary.get("lora_update_l2"),
                 "lora_update_relative_l2": summary.get("lora_update_relative_l2"),
                 "reference_policy": metadata.get("reference_policy") if stage == "grpo" else None,
-                **(grpo if stage == "grpo" else dict.fromkeys(GRPO_FIELDS)),
+                "rank": lora.get("r") if mode != "base" else None,
+                "alpha": lora.get("lora_alpha") if mode != "base" else None,
+                "target_modules": " ".join(lora.get("target_modules", [])) if mode != "base" else None,
+                "sft_lr": sft.get("learning_rate") if mode in {"sft", "sft_grpo"} else None,
+                "sft_epochs_configured": sft.get("num_train_epochs") if mode in {"sft", "sft_grpo"} else None,
+                "sft_epochs_observed": reported_sft_epoch,
+                "sft_steps": reported_sft_steps,
+                "sft_scheduler": sft.get("lr_scheduler_type") if mode in {"sft", "sft_grpo"} else None,
+                "sft_microbatch": sft.get("per_device_train_batch_size") if mode in {"sft", "sft_grpo"} else None,
+                "sft_curriculum": sft.get("curriculum") if mode in {"sft", "sft_grpo"} else None,
+                "grpo_lr": grpo_args.get("learning_rate") if mode_has_grpo(metadata) else None,
+                "grpo_steps": record.get("step", summary.get("steps")) if stage == "grpo" else None,
+                "group_size": grpo_args.get("num_generations") if mode_has_grpo(metadata) else None,
+                "temperature": grpo_args.get("temperature") if mode_has_grpo(metadata) else None,
+                "top_p": grpo_args.get("top_p") if mode_has_grpo(metadata) else None,
+                "beta": grpo_args.get("beta") if mode_has_grpo(metadata) else None,
+                "loss_type": grpo_args.get("loss_type") if mode_has_grpo(metadata) else None,
+                **{f"grpo_{key}": grpo_args.get(key) if mode_has_grpo(metadata) else None for key in (
+                    "reward", "scale_rewards", "curriculum", "num_iterations",
+                    "per_device_train_batch_size", "gradient_accumulation_steps",
+                )},
+                "train_eval_examples": train_metrics.get("examples"),
+                "train_accuracy": train_metrics.get("accuracy"),
+                "train_heldout_gap": train_metrics["accuracy"] - metrics["accuracy"] if train_metrics and metrics else None,
+                **{f"train_{name}_accuracy": train_metrics.get("accuracy_by_difficulty", {}).get(name)
+                   for name in DIFFICULTIES},
+                "checkpoint_loss": record.get("loss"),
+                "checkpoint_learning_rate": record.get("learning_rate"),
+                "checkpoint_grad_norm": record.get("grad_norm"),
+                **{field: stage_record.get(field) for field in (
+                    "elapsed_stage_seconds", "training_examples_seen", "training_tokens_seen",
+                    "generated_completion_tokens", "generated_completions", "prompt_groups", "informative_groups",
+                    "optimization_completions", "optimization_tokens",
+                )},
+                "error": metadata.get("error"),
+                **(grpo if stage == "grpo" and kind == "final" else dict.fromkeys(GRPO_FIELDS)),
                 **dict.fromkeys(PAIR_FIELDS),
+                **{f"{name}_{field}": None for name in DIFFICULTIES for field in ("wins", "losses")},
             }
             reference = before_grpo if stage == "grpo" and mode == "sft_grpo" else base_by_protocol.get(protocol)
-            if reference and reference != folder and not metadata.get("smoke"):
+            if reference and metrics and reference != folder and not metadata.get("smoke"):
                 result.update(paired_result(reference, folder))
+                for name in DIFFICULTIES:
+                    paired = paired_result(reference, folder, difficulty=name)
+                    result[f"{name}_wins"] = paired["paired_wins"]
+                    result[f"{name}_losses"] = paired["paired_losses"]
             yield result
 
 

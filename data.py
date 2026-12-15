@@ -119,12 +119,12 @@ def training_dataset(
         if not 1 <= limit <= len(rows):
             raise ValueError(f"Training limit must be between 1 and {len(rows)}")
         rows = rows.iloc[:limit]
-    if curriculum in {"medium_focus", "hard_focus"} and stage == "grpo":
+    if curriculum in {"medium_focus", "hard_focus", "medium_hard_focus"}:
         import pandas as pd
 
-        # Keep every row; one extra copy raises the chosen difficulty to one half.
-        difficulty = curriculum.removesuffix("_focus")
-        rows = pd.concat([rows, rows[rows["difficulty"].eq(difficulty)]], ignore_index=True)
+        # Oversample selected difficulties without discarding any supplied rows.
+        selected = curriculum.removesuffix("_focus").split("_")
+        rows = pd.concat([rows, rows[rows["difficulty"].isin(selected)]], ignore_index=True)
     elif curriculum is not None:
         orders = {"easy_to_hard": DIFFICULTIES, "hard_to_easy": DIFFICULTIES[::-1]}
         if stage != "grpo" or curriculum not in orders:
