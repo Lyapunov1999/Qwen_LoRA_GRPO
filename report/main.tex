@@ -1,0 +1,278 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[letterpaper,left=0.80in,right=0.80in,top=0.78in,bottom=0.77in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,tabularx,array}
+\usepackage[font=small,labelfont=bf,hypcap=false]{caption}
+\usepackage{microtype}
+\usepackage{xcolor,pgfplots}
+\usepackage[hidelinks]{hyperref}
+\usepackage{fancyhdr}
+\pgfplotsset{compat=1.17}
+\definecolor{ink}{HTML}{183047}
+\definecolor{accent}{HTML}{256B85}
+\definecolor{warm}{HTML}{C57730}
+\hypersetup{pdftitle={Structured Supervision for Parameter-Efficient Arithmetic Reasoning}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textsc{Machine Learning Course Report}}
+\fancyhead[R]{\small Structured Supervision for Arithmetic}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\setlength{\headheight}{15pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt plus 1pt}
+\setlength{\emergencystretch}{2em}
+\setlength{\textfloatsep}{10pt}
+\raggedbottom
+\makeatletter
+\renewcommand{\section}{\@startsection{section}{1}{\z@}
+  {-2.3ex plus -.5ex minus -.2ex}{1.1ex plus .2ex}{\normalfont\Large\bfseries}}
+\renewcommand{\subsection}{\@startsection{subsection}{2}{\z@}
+  {-1.7ex plus -.4ex minus -.2ex}{.65ex plus .2ex}{\normalfont\large\bfseries}}
+\makeatother
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\pp}{\,\mathrm{pp}}
+\newcommand{\final}{\texttt{FINAL: <integer>}}
+\pgfplotsset{report bars/.style={
+  ybar, width=0.95\linewidth, height=5.3cm, ymin=0,ymax=108,
+  ytick={0,25,50,75,100}, ylabel={Exact match (\%)}, ymajorgrids,
+  grid style={gray!27}, axis line style={gray!65}, tick label style={font=\small},
+  label style={font=\small}, bar width=9pt, enlarge x limits=0.14,
+  legend style={draw=none,fill=none,font=\small,at={(0.5,1.01)},anchor=south,legend columns=-1}
+}}
+\begin{document}
+
+{\small\color{accent}\textsc{Four-round experimental study}}\par
+\vspace{0.3em}
+{\raggedright\color{ink}\LARGE\bfseries
+Structured Supervision for\\ Parameter-Efficient Arithmetic Reasoning\par}
+\vspace{0.25em}
+{\large Four rounds of LoRA adaptation on Qwen2.5-0.5B-Instruct\par}
+
+\begin{abstract}
+\noindent We reconstruct four rounds of arithmetic adaptation with frozen Qwen2.5-0.5B-Instruct and a one-million-trainable-parameter cap. The first three rounds varied adapter allocation, training schedules and group-relative policy optimization (GRPO) while supervising final answers only. Their best locally submission-eligible result was 60.67\% on 300 supplied validation questions, from a secondary checkpoint analysis; the predefined Run~3 GRPO endpoint did not improve mean accuracy. Run~4 changed the targets for supervised fine-tuning (SFT). With the prompt, adapter, 5,040 example exposures and 315 updates matched, Mixed SFT increased internal development accuracy from 62.50\% to 97.50\% and Hard accuracy from 20.00\% to 95.00\%; token and time budgets differed. Across three locked full-data seeds, Mixed SFT reached 96.89\% on validation, and binary outcome GRPO increased the mean to 98.00\%, with a best seed of 98.33\%. Process reward did not improve the matched development endpoint. Mixed SFT transferred to replacement operands (46/47) but declined on unseen operator arrangements (23/24 to 17/24). These research-only results support explicit supervision of arithmetic states on the tested distribution, not mastery of a general algorithm or an official competition result.
+\end{abstract}
+
+\section{Introduction}
+
+A final-answer label confirms whether a calculation succeeded but does not identify the first wrong operation or whether its result was carried forward. This is important when adapting a small frozen model: changing which weights can move or rewarding exact answers does not necessarily supply the missing intermediate information. In this project, single-step validation performance eventually saturated with answer-only training, whereas many two-operation expressions remained incorrect even on the training set. The four-round design makes it possible to ask whether this gap was primarily sensitive to adapter capacity, rollout optimization, or the information supplied by SFT.
+
+The investigation uses five local Git snapshots and archived predictions, configurations, histories, adapters and diagnostics \cite{project}. It separates fixed internal development comparisons, supplied validation with preselected endpoints, and validation used for secondary checkpoint selection. Rescoring archived generations verifies the recorded outcomes, not the ability to reproduce training from scratch.
+
+\section{Problem and evaluation}
+
+Each input is an integer expression, not a word problem. There are 1,800 labeled training examples, 300 labeled validation examples, and 600 test inputs without supplied answers. Each split is balanced over six forms: Easy $a+b$ and $a-b$; Medium $a\times b$ and $a+b\times c$; Hard $a\times b-c$ and $(a-b)\times c$. There are 300, 50 and 100 examples per form in train, validation and test, respectively. A fixed internal development split samples 40 per difficulty from training (split seed~103), leaving 1,680 fit rows; unlike supplied validation, development is not balanced by expression form. Independent arithmetic matched all 2,100 supplied labels; no exact expression repeats across normalized splits.
+
+Evaluation passes only the expression into the saved user prompt and takes one greedy completion (one beam, at most 128 new tokens). The last nonblank line must be \final, with no earlier line beginning with \texttt{FINAL:}; invalid output is incorrect. Exact match is counted overall and by difficulty. No calculator is invoked in model inference. Sampling pass@$K$ counts prompts with at least one correct sample, not greedy accuracy.
+
+\clearpage
+\section{Adaptation and training objectives}
+
+\subsection{Frozen model and parameter allocation}
+
+The project uses checkpoint \texttt{7ae5576} of Qwen2.5-0.5B-Instruct and its associated tokenizer \cite{yang2024qwen}. It has 24 transformer layers, hidden width 896, and query and key/value widths 896 and 128, respectively. In each chosen linear projection, LoRA \cite{hu2022lora} replaces the effective weight by $W_0+(\alpha/r)BA$, where $A\in\mathbb{R}^{r\times d_{\mathrm{in}}}$ and $B\in\mathbb{R}^{d_{\mathrm{out}}\times r}$. Only $A$ and $B$ receive gradients; the standard adapter uses zero dropout and trains no biases. The implementation checks that only LoRA parameters are trainable and rejects counts above $10^6$. A rank-$r$ Q/V adapter uses
+\[
+  N_{qv}(r)=24 r\big[(896+896)+(896+128)\big]=67{,}584r .
+\]
+Thus Q/V rank 8 ($\alpha=16$) and Q/K/V/O rank 4 ($\alpha=8$) each use 540,672 parameters. Q/V ranks 12 and 14 use 811,008 and 946,176; Q/K/V/O rank 7 also uses 946,176. The allocation variants preserve $\alpha/r=2$, including module-specific overrides.
+
+\subsection{Completion-only supervised fine-tuning}
+
+Training examples are native TRL conversational prompt--completion pairs \cite{trl0222}. For token sequence $z$ and assistant-side mask $m$, SFT minimizes the mean negative log-likelihood over unmasked tokens,
+\begin{equation}
+   \mathcal{L}_{\mathrm{SFT}}=
+   -\frac{\sum_{j,t}m_{jt}\log \pi_\theta(z_{jt}\mid z_{j,<t})}
+          {\sum_{j,t}m_{jt}} .
+   \label{eq:sft}
+\end{equation}
+Labels at prompt and padding positions are set to $-100$ (ignored). The archived native collator audit includes the assistant header, target, assistant end token and trailing newline among supervised positions; it is not just a loss on the integer. Before Run~4 the target body contained only the terminal answer line. The same masked objective can learn a structured target without modifying the trainer or adding an auxiliary prediction head.
+
+\subsection{Group-relative policy optimization}
+
+For a training expression $x$, native GRPO \cite{shao2024deepseekmath,trl0222} samples $G$ completions and assigns scalar rewards $R_i$. With group scaling, their advantages and token probability ratios are
+\[
+ A_i=\frac{R_i-\overline{R}}{\operatorname{sd}_{\mathrm{sample}}(R)+10^{-4}},
+ \qquad
+ \rho_{it}=\frac{\pi_\theta(y_{it}\mid x,y_{i,<t})}
+                 {\pi_{\mathrm{old}}(y_{it}\mid x,y_{i,<t})}.
+\]
+Writing $d_{it}=\log\pi_{\mathrm{ref}}(y_{it}\mid\cdot)-\log\pi_\theta(y_{it}\mid\cdot)$ and $k_{it}=e^{d_{it}}-d_{it}-1$, the token loss is
+\[
+   \ell_{it}=-\min\{\rho_{it}A_i,\operatorname{clip}(\rho_{it},1-\epsilon,1+\epsilon)A_i\}
+   +\beta\,k_{it}.
+\]
+In the early GRPO loss, the token mean is taken within each completion and then across sequences. Later selected settings use the TRL DAPO loss normalization: sum over masked completion-token losses divided by the native generation-batch completion-token count \cite{yu2025dapo,trl0222}. This is not the full DAPO recipe; it does not imply dynamic rejection sampling or asymmetric clipping.
+
+The nonzero-$\beta$ PEFT reference is the frozen base (adapter disabled), not the SFT checkpoint. An equal-reward group provides no relative reward gradient, though a KL term can still contribute. In the usual one-iteration, rollout-aligned setting TRL uses detached current log probabilities for the old policy: the forward ratio is one, but its derivative is not zero. Zero policy-ratio clipping is therefore not evidence of zero optimizer updates.
+
+\clearpage
+\section{Experimental evolution: Runs 1--3}
+
+\textbf{Run 1: reward signal and warm start.} The first hypothesis was that relative reward could improve arithmetic with a small adapter, especially if supervised training supplied a better initial policy. GRPO assigned 1 to correct valid output, 0.1 to valid wrong output and 0 to invalid output. Cold GRPO, including the equal-capacity all-attention comparison, matched the frozen model at 143/300. One epoch of answer-only SFT raised accuracy to 159/300, but subsequent GRPO gained and lost one question. Cold Q/V, warm Q/V and cold Q/K/V/O had only 208, 225 and 230 unequal-reward groups out of 1,800, respectively. Warm-start rollouts were more accurate (53.79\% vs.\ 48.53\% cold Q/V) but still mostly equal-reward. Logged gradient norms and saved adapter changes contradict the hypothesis that the optimizer did nothing. Nearly all rollouts were valid and short; sparse relative signal and the KL-to-base tether warranted follow-up, but neither was isolated as the sole cause.
+
+\textbf{Run 2: stronger answer-only SFT and rollout screening.} The default prompt scored 53.33\% on development; an explicit reasoning prompt scored 51.67\% with eight invalid outputs. At the same 540,672 parameters, Q/V rank~8 trained for five epochs reached 66.67\% on development; in a longer schedule this fell to 65.83\% by epoch~8. Gate-only rank~4 (552,960), mixed Q/V and gate/up allocation (546,816), and Q/V plus down-projection adapters (955,392) did not exceed it. The mixed \emph{module allocation} is unrelated to Run~4 Mixed targets. The selected sampling probe ($G=8$, $T=1$, top-$p=.95$) gave 22.2\% mixed groups on 36 training questions, including 50\% of Hard groups. None of seven 96-step development screens exceeded the 66.67\% SFT start. Higher-LR uniform, Hard-focused, KL and format arms scored 63.33, 62.50, 63.33 and 64.17\%; lower-LR unscaled, rollout reuse and group-scaled arms scored 66.67, 65.00 and 66.67\%. Hard-focused sampling made more unequal-reward groups but lowered accuracy. The full-data comparison after epoch~5 improved by four answers for seed~42 and was flat for seed~123; the exploratory epoch~3 start yielded the selected 178/300, not a replication of the epoch~5 setup.
+
+\textbf{Run 3: capacity, compute and selection discipline.} Rank~12 and rank~14 Q/V, rank~7 all-attention, larger SFT learning rates, cosine scheduling and Medium/Hard oversampling failed to beat the 66.67\% rank~8 development maximum (65.00--65.83\% for the capacity variants). With the same 2,560 samples and 80 updates, $G=16$ raised the informative fraction relative to $G=8$ (34.38\% vs.\ 23.44\%) but yielded fewer informative groups (55 vs.\ 75). Even with 32 samples, the strongest SFT start never generated a correct answer for 7/24 held-out Hard prompts. DAPO normalization did not win in the short matched control; there was no equally long original-loss run. Longer development GRPO peaked at 68.33\% at steps 240 and 320. Saving optimizer/RNG and rollout state improved auditability. The locked 240-step formal comparison was flat on average. A shared step~120 was examined after observing the fixed endpoints; it provided the selected 60.67\% result, not an independent confirmation. That checkpoint solved only 114/600 Hard training items and 10/100 Hard validation items. Low train accuracy, short well-formatted outputs and failures on composition motivated a change in supervision.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lYY@{}}
+\toprule
+& SFT: epochs, updates, effective batch & GRPO: updates, completions/update, group size \\
+\midrule
+R1 & 1, 113, $4{\times}4$; $10^{-4}$, cosine & 450, $2{\times}8$, $G=4$; $5{\times}10^{-6}$, cosine \\
+R2 & 5, 565, $16{\times}1$; $10^{-4}$; selected E3 at 339 & 160, $16{\times}2$, $G=8$; $10^{-5}$, constant \\
+R3 & 5, 565, $16{\times}1$; $10^{-4}$, constant & 240, $16{\times}2$, $G=8$; $10^{-5}$, constant \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{Archived full-fit schedules (microbatch $\times$ accumulation). R1 uses 3\% warmup in both stages, $T=.9$, top-$p=1$, $\beta=.04$. R2/R3 SFT use constant LR after 2\% warmup; GRPO uses $T=1$, top-$p=.95$, binary reward, $\beta=0$, group scaling, $\epsilon=.2$ and one iteration, with five and three warmup updates, respectively. All GRPO caps are 64 new tokens.}
+\label{tab:early}
+\end{center}
+
+\clearpage
+\section{Run 4: constructing and isolating Mixed SFT}
+
+Run~4 adds supervision of operation choice, intermediate values and their reuse. It parses each training expression into a precedence-aware tree using bounded integer arithmetic syntax and exact rational values without executing the input as code. Reductions follow a deterministic child-before-parent order, preserve the value at each state and must end at the supplied label. An inconsistency fails target construction. Development excludes held-out rows before constructing any traces. The common research prompt asks to show useful calculation steps when needed in addition to the original instruction; neither prompt reveals the difficulty.
+
+Mixed chooses exactly one target per original expression. The full dataset contains 600 Easy final-only targets, 600 Medium targets with one equation per atomic operation, and 600 Hard targets with atomic equations and, where applicable, place-value multiplication. For Hard, the larger-magnitude factor is split into nonzero signed decimal parts when at least two exist, then partial products and cumulative sums are written before subsequent operations. In the saved full dataset, 479 Hard targets expand a product; the other 121 retain atomic equations. Thus 26.6\% of all examples show literal place-value decomposition. Development uses 560 examples per difficulty. Mixed adds no subproblems. The script verifies length against a 128-token generation and 256-token SFT sequence budget; Mixed suffixes average 26.19 tokens and reach 63 through EOS in the separate length audit (final-only averages 6.63). The mask and loss in Eq.~\eqref{eq:sft} apply unchanged.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+Input and difficulty & Archived target body (successive lines shown inline) \\
+\midrule
+$54+5\times9$ (Medium) & $5\times9=45$; $54+45=99$; \texttt{FINAL: 99} \\
+$76\times92-36$ (Hard) & $90\times76=6840$; $2\times76=152$; $6840+152=6992$; $6992-36=6956$; \texttt{FINAL: 6956} \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{Real Mixed SFT training targets. The final-only control would retain just the terminal line.}
+\end{center}
+
+Figure~\ref{fig:supervision} compares seed~42 checkpoints with the same research prompt and 315 updates. B and G saw the same 5,040 original-example exposures. G fixed 42 questions with no losses (30 Hard), but processed 467,283 non-padding tokens versus 368,616 for B, and ran longer. Concise equations (C) already scored 112/120 after 105 updates and 151,416 tokens, more accurate than B at 315; exposure to more tokens alone is an insufficient explanation. The historical original-prompt A scored 74/120 at step 315 versus B's 75/120. The comparison isolates target design from prompt, adapter and update count, not from token content, sequence length or test-time computation.
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[report bars, symbolic x coords={B,C,D,E,F,G,H,I},xtick=data,
+  enlarge x limits=0.09, height=4.7cm]
+\addplot[fill=accent,draw=accent] table[x=arm,y=overall]{figures/supervision.dat};
+\addplot[fill=warm,draw=warm] table[x=arm,y=hard]{figures/supervision.dat};
+\legend{Overall ($n=120$),Hard ($n=40$)}
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{Prompt- and step-matched development ablation. B: final only; C: equations; D: expression reduction; E: prose plus equations; F: uniform decomposition; G: Mixed; H: C plus unique derived subproblems; I: G with single- then two-step order. H matches updates, not original-example exposures.}
+\label{fig:supervision}
+\end{center}
+
+\clearpage
+\section{Run 4: ablations and outcome refinement}
+
+\subsection{Granularity, augmentation and order}
+
+At 315 updates, plain equations, reduction, prose plus equations and uniform decomposition scored 114, 113, 113 and 114 out of 120, respectively, against Mixed's 117. Uniform decomposition scored 37/40 on Hard versus 38/40 for Mixed, but was less accurate on Easy (37/40 vs.\ 40/40). Mixed generated 24.38 tokens per development item on average versus 22.27 for equations and 32.14 for uniform decomposition. The differences among structured methods are small and single-seed; these results favor task-relevant intermediate information over uniformly long targets or natural-language explanation for this setting.
+
+The subproblem arm H adds 1,223 unique atomic subproblems to 1,680 original fit examples after discarding 465 matching or repeated derivations. At step 182 it scored 116/120; at step 210 H led C by only one answer (115 vs.\ 114), with identical Hard scores (36/40). At 315 it fell below C (113 vs.\ 114). The evidence does not establish persistent value from synthetic subproblems. The strict operation-count curriculum I underperformed shuffled Mixed at 315 (114 vs.\ 117 overall, 34 vs.\ 38 Hard); this does not exclude other curricula.
+
+\subsection{GRPO reward arms and actual signal}
+
+GRPO updates the SFT adapter using its saved prompt. The outcome reward is $R_o=\mathbf{1}[\text{parsed answer}=\text{gold}]$. Process reward $R_p$ is the fraction of a permitted trajectory covered by a verified contiguous prefix. It checks local arithmetic and advancement from the source expression, accepts direct atom-by-atom equations as well as canonical decomposition, and awards no new credit for unrelated or repeated steps. A valid final line is required, but it may contain a wrong integer; truncation earns no process credit. The combined arm uses $R_o+0.25R_p$, so a wrong answer cannot outrank a correct one.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+SFT start $\to$ reward & Correct/120 & Hard/40 & Gains/losses & Signal/320 & Gen.\ tokens \\
+\midrule
+Answer-only $\to$ Outcome & 75 & 8 & 1/1 & 71 & 16,922 \\
+Mixed $\to$ Outcome & 117 & 38 & 1/1 & 10 & 62,455 \\
+Mixed $\to$ Process & 117 & 38 & 1/1 & 10 & 62,326 \\
+Mixed $\to$ Combined & 116 & 37 & 1/2 & 10 & 62,350 \\
+\bottomrule
+\end{tabular}
+\captionof{table}{Matched 80-update development arms. Signal is the number of fresh groups with nonzero reward advantage under the optimized reward. Equal completion counts do not imply equal token cost.}
+\label{tab:reward}
+\end{center}
+
+On a fixed 12-question Hard probe Mixed had 384/384 correct samples; the final-only control had 41/384. Process and combined channels added no informative groups in training from Mixed. The answer-only arm had 74 all-wrong groups and no net greedy gain despite more informative groups overall. Across the formal Mixed Outcome runs, only 36/960 groups carried nonzero advantage; the only all-wrong group had no process variance. A strong start makes correct candidates available but also limits reward contrast when almost all samples are right.
+
+Outcome was selected on development by final overall accuracy, then Hard accuracy and preference for the simpler reward. The formal settings were fixed before the three full-data runs. The adapter remained Q/V rank~8, $\alpha=16$. SFT used $10^{-4}$, a 16-example batch, no accumulation, constant LR after 2\% warmup, and three epochs (315 dev or 339 full updates). GRPO used 80 updates at $10^{-5}$ with three warmup updates, $16\times2$ completions per update, $G=8$, $T=1$, top-$p=.95$, 64 completion and 256 prompt tokens, group scaling, one policy iteration, symmetric $\epsilon=.2$, DAPO normalization and no KL. Each run drew 2,560 completions in 320 groups.
+
+\clearpage
+\section{Consolidated experimental results}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lYrrrr@{}}
+\toprule
+Run & Supplied validation checkpoint & Overall (\%) & Easy & Med. & Hard \\
+\midrule
+1 & Frozen; cold GRPO Q/V or all-attention & 47.67 & 98 & 42 & 3 \\
+1 & Answer SFT; same run after warm GRPO & 53.00 & 99 & 57 & 3 \\
+2 & SFT E5 (E1: 54.67\%) & 57.33 & 100 & 68 & 4 \\
+2 & E5 $\to$ GRPO, seed 42 / 123 & 58.67 / 57.33 & 99 / 100 & 70 / 66 & 7 / 6 \\
+2 & SFT E3 $\to$ GRPO, selected seed 42 & 58.00 $\to$ 59.33 & 100 & 66 $\to$ 70 & 8 \\
+3 & SFT E5 $\to$ fixed step 240, three-seed mean & 58.44 $\to$ 58.44 & 100 & 69.00 $\to$ 68.67 & 6.33 $\to$ 6.67 \\
+3 & Step 120, secondary three-seed mean & 59.22 & 100 & 69.00 & 8.67 \\
+3 & Step 120, selected seed 42 & 60.67 & 100 & 72 & 10 \\
+\midrule
+4 & Mixed $\to$ Outcome, seed 42 & 98.00 $\to$ 98.33 & 99 & 98 & 97 $\to$ 98 \\
+4 & Mixed $\to$ Outcome, seed 123 & 95.67 $\to$ 98.00 & 100 & 97 & 90 $\to$ 97 \\
+4 & Mixed $\to$ Outcome, seed 777 & 97.00 $\to$ 97.67 & 97 $\to$ 99 & 97 & 97 \\
+4 & Locked three-seed mean & 96.89 $\to$ 98.00 & 98.67 $\to$ 99.33 & 97.33 & 94.67 $\to$ 97.33 \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{Accuracy in percent on the same 300 labeled validation items, 100 per difficulty. Shared baseline results are grouped only where all three strata agree; an unpaired slash separates seeds. Run~4 is research-only; Run~3 step~120 is secondary and selected, not a predefined endpoint.}
+\label{tab:formal}
+\end{center}
+
+\textbf{Earlier GRPO was not reliable across seeds.} In Run~2 the selected E3 warm start gained five and lost one relative to its own SFT ($p=.219$). Run~3 seeds 42, 123 and 777 moved from 172, 173 and 181 correct to 176, 173 and 177 at 240 updates; sample SDs of absolute scores were 1.64 and 0.69 percentage points before and after GRPO. At shared step~120, scores were 182, 174 and 177 ($59.22\%\pm1.35\pp$ sample SD); one seed was worse than its SFT. The selected seed~42 was a net four answers better than Run~2's selected model (six gains, two losses; exact paired $p=.289$). The rank~8 E5 development checkpoint was 11/40 on Hard versus 4/100 after full-data training for seed~42. Equal weighting of the six forms lowers overall development accuracy to about 64.56\%, but shape mix alone does not explain the Hard gap.
+
+\textbf{The large Run~4 difference precedes reinforcement learning.} Relative to Run~3's mean SFT, Mixed SFT is $38.44\pp$ higher on the same validation set (computed from unrounded counts), but the formal pipelines differ in both prompt and schedule. The stronger attribution is the prompt- and step-matched development ablation. After Outcome GRPO the per-seed gains/losses were 2/1, 8/1 and 3/1, for mean $+1.11\pp$ and sample SD $1.07\pp$. Overall sample SD fell from $1.17\pp$ to $0.33\pp$; two-sided exact paired $p$-values were 1.000, .039 and .625, respectively. These are descriptive comparisons on reused items, not 900 independent examples; the nominal .039 does not establish robustness. For seed~42, full-train exact matches rose from 1,773 to 1,793 of 1,800, with all net gains on Hard (574 to 594 of 600).
+
+\textbf{Compute was not matched across rounds.} Logged seed~42 stage times for SFT/GRPO on an RTX~5080 Laptop GPU in BF16 were R1 54.5/470.2\,s, R2 97.6/84.0\,s (five-epoch SFT that supplied the E3 snapshot), R3 81.1/116.1\,s (full fixed endpoint), and R4 76.6/147.2\,s. The latter GRPO run generated 67,016 tokens, versus 50,793 in Run~3, despite 80 versus 240 updates. Run~4 peak CUDA allocation was 6.81/4.96\,GiB versus Run~3's 3.87/3.03\,GiB. These are archived stage times and allocated memory, not a controlled throughput benchmark or total VRAM.
+
+\clearpage
+\section{Error analysis and generalization}
+
+\textbf{Where calculations fail.} Answer-only outputs do not reveal the hidden computation. For example, the frozen model returned 6120 for $72\times85-44$ (gold 6076), consistent with stopping after the product but not proof of which operation the model attempted. In contrast, Concise Equations at 210 updates produced a locally correct second operation using its own first value in 56/56 two-operation development completions. Four failures began with wrong first products: for $26\times86-32$, it wrote $26\times86=2196$, then correctly computed $2196-32=2164$ rather than using the true product 2236. With Mixed at step 315, the first product was correct in all 18 $a\times b-c$ examples and the final answer in 16. One failure inserted an unrelated $2\times2000$ after a correct product; another correctly carried 1078 into the next line but claimed $1078-86=1092$. Mixed was not better than the earlier C checkpoint at the observed propagation metric (55/56 vs.\ 56/56); the measured difference on this subtype was improved first multiplication. These examples distinguish arithmetic, state propagation and an incorrect operation plan without treating visible equations as direct access to internal reasoning.
+
+\textbf{Numerical transfer.} A CPU FP32 greedy diagnostic sampled eight development sources per expression form, replaced operands at the same digit length and excluded one exact collision with a derived training subproblem. On the retained 47 pairs, Mixed changed from 45/47 on originals to 46/47 on replacements; prompt-matched final-only changed from 27 to 26, and prior eligible GRPO from 30 to 28. Two retained replacements were commutative equivalents of original training expressions; excluding both leaves Mixed at 44/45. Mixed retained 37/39 under commutation and moved from 46/48 to 45/48 under explicit parentheses. The eligible prior model was fitted on all 1,800 rows and could have seen the source items, so its original scores are not held-out observations.
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[report bars, height=4.9cm,
+  symbolic x coords={Answer,Prior-GRPO,Steps,Mixed},xtick=data,
+  xticklabels={Answer SFT,Prior GRPO,Equations,Mixed}]
+\addplot[fill=accent,draw=accent] table[x=arm,y=numeric]{figures/perturbations.dat};
+\addplot[fill=warm,draw=warm] table[x=arm,y=structural]{figures/perturbations.dat};
+\legend{Operand replacement ($n=47$),Operator shift ($n=24$)}
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{Accuracy on perturbed inputs, not supplied validation. The two batteries use different source samples and denominators; the text compares each variant with its own matched original.}
+\label{fig:ood}
+\end{center}
+
+\textbf{Structural transfer.} A separate battery keeps operands but alters operator arrangements for eight examples from each two-step form. Mixed drops from 23/24 to 17/24; answer-only drops from 5 to 2, historical GRPO from 7 to 2, and concise equations from 22 to 20. Derived subproblems at matched step 210 tie concise equations at 20/24. The $a\times b+c$ surface order is new but commutatively related to a seen operator tree; $(a+b)\times c$ changes the nested operation. Some changes also enlarge intermediate values, so this is not a pure intervention on structure. Mixed correctly reaches 111 for $(96+15)\times2$ but decomposes it as $10+11$; in $53\times99+45$ it reaches 5247 and omits the addition. The gap shows that success with changed numbers inside familiar forms does not guarantee correct execution of an unfamiliar operation sequence.
+
+\clearpage
+\section{Discussion and limitations}
+
+\textbf{What the comparisons establish.} The best evidence is not the jump between the historical and research pipelines, which changed multiple settings. It is the Run~4 prompt-matched treatment with unchanged model, rank, identities and update count. Final-answer and structured targets contain the same gold answer but differ in whether precedence, operation outputs and the next operation's input are directly learned. The ability of the shorter equation arm to beat the final-only endpoint with fewer total training tokens weakens a purely token-volume explanation. Trace analysis supports learning of externally visible state transitions: a generated value can be propagated correctly even when it is numerically wrong. It does not show that the network implements a symbolic interpreter. The modest differences among structured arms, including the absence of a stable derived-subproblem gain, are weaker evidence than the structured-versus-final contrast.
+
+\textbf{What reinforcement learning adds.} Changing the rollout distribution or normalization did not reliably lift the answer-only checkpoint. Under independent binary outcomes with prompt-specific success probability $p_x$, the chance of unequal outcomes is $1-p_x^G-(1-p_x)^G$. A pooled success rate obscures very easy and very difficult prompts; dependence can also invalidate the formula. The group counts show why more samples or higher reward need not improve greedy accuracy. Mixed SFT made correct trajectories much more likely, letting outcome GRPO favor them when group rewards differed. All three formal deltas were positive, but development was unchanged and one seed accounted for most of the net improvement. Process and combined rewards did not improve development or add useful all-wrong group contrast. There is no three-seed formal process comparison.
+
+\textbf{What the evaluation cannot establish.} The study uses one internal split and repeatedly evaluates the same validation items; the best eligible checkpoint and best research seed are selected maxima. The bank covers six forms with operands from 2 to 99. Division, longer chains and unfamiliar magnitudes remain unverified. SFT arms are not matched for token, time or decoding cost, and there is no full-data prompt-matched final-only three-seed formal control. A stronger test would predefine a shape-and-magnitude holdout, compare matched update and token budgets separately, and score trace components before selecting a policy endpoint.
+
+\textbf{Eligibility and provenance.} The one-million parameter rule and a completed non-smoke, non-development GRPO stage are enforced locally. The project found no matching official brief that confirms whether generated intermediate labels, derived questions or research rewards are permitted. Run~4 was conservatively designated research-only, including its answer-only control; the training and submission code prevents flagged adapters from entering the ordinary submission path. This is an internal rule under uncertain competition policy, not proof of an explicit ban. A local 600-row Run~4 inference export exists despite the tracked Run~4 report's statement that no new submission CSV was generated. Its manifest identifies the research checkpoint and local-only export path. Neither that file nor the earlier eligible CSVs demonstrate upload or an official leaderboard result.
+
+\textbf{Reproduction.} Replay each snapshot with its archived configurations and fresh output paths. For locked Run~4, train Mixed SFT on the full training CSV, warm-start binary GRPO from the same seed's final SFT adapter, and retain step 80. Preserve the research flag and prompt. The audit maps the evaluation files and figure inputs.
+
+\section{Conclusion}
+
+At fixed 540,672-parameter capacity, process-aware SFT targets changed arithmetic performance more than the tested capacity and GRPO tuning. Mixed SFT transferred to new operands within familiar forms and supported small additional outcome-based gains, while operator shifts still exposed missed operations and faulty decompositions. The defensible result is stronger bounded arithmetic reasoning under explicit intermediate supervision, not general algorithmic competence or a competition score.
+
+\clearpage
+\bibliographystyle{unsrt}
+\bibliography{references}
+\end{document}
