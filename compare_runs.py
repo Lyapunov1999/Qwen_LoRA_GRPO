@@ -66,6 +66,8 @@ def weighted_grpo_metrics(path, config):
                 source = {
                     "binary": "rewards/correct_answer_rate/std",
                     "low_format": "rewards/low_format_reward/std",
+                    "process": "rewards/process_reward/std",
+                    "combined": "rewards/combined_reward/std",
                 }.get(settings.get("reward"), source)
             value = row.get(source)
             if value is None and use_native_group_std and "frac_reward_zero_std" in row:
@@ -262,6 +264,7 @@ def comparison_rows(runs):
                 "mode": mode,
                 "split": split,
                 "smoke": metadata.get("smoke", False),
+                "research_only": metadata.get("research_only", config.get("research_only", False)),
                 "checkpoint_kind": kind,
                 "stage": stage,
                 "checkpoint_step": record.get("step", reported_sft_steps if stage == "sft" else summary.get("steps")),
@@ -296,6 +299,8 @@ def comparison_rows(runs):
                 "sft_scheduler": sft.get("lr_scheduler_type") if mode in {"sft", "sft_grpo"} else None,
                 "sft_microbatch": sft.get("per_device_train_batch_size") if mode in {"sft", "sft_grpo"} else None,
                 "sft_curriculum": sft.get("curriculum") if mode in {"sft", "sft_grpo"} else None,
+                "sft_supervision": sft.get("supervision", "final") if mode in {"sft", "sft_grpo"} else None,
+                "sft_derived_subproblems": sft.get("derived_subproblems", False) if mode in {"sft", "sft_grpo"} else None,
                 "grpo_lr": grpo_args.get("learning_rate") if mode_has_grpo(metadata) else None,
                 "grpo_steps": record.get("step", summary.get("steps")) if stage == "grpo" else None,
                 "group_size": grpo_args.get("num_generations") if mode_has_grpo(metadata) else None,

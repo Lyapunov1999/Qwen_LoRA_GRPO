@@ -31,6 +31,59 @@ def draw_curves(axis, rows, x_key, y_key, colors, metadata, *, divisor=1.0, line
             axis.plot(xs, ys, color=color, marker=marker, markersize=4, linewidth=1.8, linestyle=linestyle)
 
 
+def plot_process_rewards(summaries, metadata, output):
+    """Plot research rewards on separate axes without changing legacy probe figures."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import MaxNLocator, PercentFormatter
+
+    pairs = sorted({sampling_pair(row, metadata) for row in summaries})
+    styles = {pair: ["-", "--", ":", "-."][index % 4] for index, pair in enumerate(pairs)}
+    group_sizes = sorted({int(row["group_size"]) for row in summaries})
+    rewards = {"binary": ("Outcome", "#164E82"), "process": ("Process", "#B34712"),
+               "combined": ("Combined", "#11816F")}
+    figure, axes = plt.subplots(3, len(DIFFICULTIES), figsize=(13, 9), constrained_layout=True)
+    figure.suptitle("Verified reward signal · training-only research probe", fontweight="semibold")
+    end = max(
+        float(row[f"{reward}_mean_within_group_reward_variance"])
+        for row in summaries for reward in rewards
+    )
+    wrong_groups = max(int(row["all_incorrect_with_process_signal_groups"]) for row in summaries)
+    for column, difficulty in enumerate(DIFFICULTIES):
+        rows = [row for row in summaries if row["difficulty"] == difficulty]
+        axes[0, column].set_title(difficulty.title(), fontweight="semibold")
+        for pair, line in styles.items():
+            for reward, (_, color) in rewards.items():
+                draw_curves(axes[0, column], rows, "group_size", f"{reward}_informative_group_rate",
+                            {pair: color}, metadata, linestyle=line)
+                draw_curves(axes[1, column], rows, "group_size", f"{reward}_mean_within_group_reward_variance",
+                            {pair: color}, metadata, linestyle=line)
+            draw_curves(axes[2, column], rows, "group_size", "all_incorrect_with_process_signal_groups",
+                        {pair: rewards["process"][1]}, metadata, linestyle=line)
+        axes[0, column].set_ylim(0, 1.05)
+        axes[0, column].yaxis.set_major_formatter(PercentFormatter(xmax=1))
+        axes[1, column].set_ylim(0, (end or 0.01) * 1.08)
+        axes[2, column].set(xlabel="Group size (k)", ylim=(0, wrong_groups * 1.10 + 1))
+        axes[2, column].yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=2))
+        for row in range(3):
+            axis = axes[row, column]
+            axis.set_xticks(group_sizes)
+            axis.spines[["right", "top"]].set_visible(False)
+            axis.set_axisbelow(True)
+            axis.grid(axis="y", color="#E4E8EE")
+    for axis, ylabel in zip(axes[:, 0], ("Informative groups", "Mean within-group variance",
+                                       "All wrong with process signal\n(group count)"), strict=True):
+        axis.set_ylabel(ylabel)
+    handles = [Line2D([0], [0], color=color, label=label) for label, color in rewards.values()]
+    handles.extend(
+        Line2D([0], [0], color="#6B7280", linestyle=line, label=f"T={temp:g}, p={top_p:g}")
+        for (temp, top_p), line in styles.items()
+    )
+    figure.legend(handles=handles, ncols=min(len(handles), 6), frameon=False, loc="outside lower center")
+    figure.savefig(output, dpi=165)
+    plt.close(figure)
+
+
 def plot_experiment(experiment, output):
     import matplotlib
 
@@ -159,6 +212,9 @@ def plot_experiment(experiment, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=165)
     plt.close(figure)
+    if "process_informative_group_rate" in summaries[0]:
+        filename = "process_rewards.png" if output.name == "exploration.png" else f"{output.stem}_process_rewards.png"
+        plot_process_rewards(summaries, metadata, output.with_name(filename))
 
 
 def main():

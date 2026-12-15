@@ -181,3 +181,21 @@ Round three's selected eligible checkpoint reached **60.67%** on official valida
 ```sh
 python submit.py --adapter outputs/round3/formal_grpo_s42/best_adapter --output outputs/round3/submission.csv
 ```
+
+## Round 4: arithmetic supervision (research only)
+
+[Round-four report](reports/ROUND4_RESULTS.md) separates verified historical competition outputs from research experiments. No official rules covering generated calculation targets, derived questions, or process rewards were available. New paths require `research_only: true`, cannot initialize non-research training, and are rejected by the submission command. The existing round-three adapter and submission remain unchanged.
+
+The research runner holds Q/V rank 8, α 16, the pinned and frozen base, the existing optimizer, and the terminal `FINAL: <integer>` parser fixed. Greedy evaluation keeps the existing 128-token cap; the matched GRPO arms use 64 rollout tokens. SFT verifies every fit-only target against the train CSV using exact arithmetic, records its trace, and fails closed on invalid or over-budget targets. Neither the answer evaluator nor submission inference uses those targets or a solver to generate predictions.
+
+```sh
+python -m unittest discover -s tests -v
+python run_round4.py steps_replay --stage sft --supervision steps
+python run_round4.py mixed_replay --stage sft --supervision mixed
+python run_round4.py combined_replay --stage grpo --warm outputs/round4/mixed_replay/best_adapter --reward combined --max-steps 80
+python summarize_round4_rollouts.py outputs/round4/combined_replay --out-dir outputs/round4/combined_replay_rollouts
+```
+
+Add `--full` only for research confirmation: it trains on all supplied training rows and evaluates formal validation at the fixed stopping point, without selecting on it. Development is the default. The auxiliary process scorer verifies a canonical connected prefix and is intentionally conservative about alternate derivations; see the [reward tests](reports/ROUND4_REWARD_TESTS.md) for actual scores on adversarial outputs.
+
+Three fixed seeds averaged **96.89% after mixed SFT** and **98.00% after binary GRPO** on the formal validation split in research runs. The fixed development process/combined reward comparisons did not add informative groups or exceed the binary arm. The 98.33% research checkpoint is not submission-eligible; the separately verified 60.67% round-three submission remains the best under the known competition constraints.

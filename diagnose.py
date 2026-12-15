@@ -352,9 +352,16 @@ def audit_supervision(args):
             counts["generation_prefill_supervised_tokens"] += prefilled
             counts["answer_only_examples"] += re.fullmatch(r"FINAL: [+-]?\d+", raw["completion"][0]["content"]) is not None
             difficulty = rows[index]["difficulty"]
-            if difficulty not in strata_seen:
-                strata_seen.add(difficulty)
+            stratum = expression_features(rows[index]["expression"])["shape"] if args.examples_by_shape else difficulty
+            if stratum not in strata_seen:
+                strata_seen.add(stratum)
+                messages = raw["prompt"] + raw["completion"]
+                rendered = tokenizer.apply_chat_template(messages, tokenize=False)
+                # Use the rendered generation prompt's boundaries so an implicit template system message is visible.
+                rendered_prompt = tokenizer.apply_chat_template(raw["prompt"], tokenize=False, add_generation_prompt=True)
                 examples.append({**rows[index], "prompt_messages": raw["prompt"], "completion_messages": raw["completion"],
+                                 "rendered_chat": rendered, "rendered_generation_prompt": rendered_prompt,
+                                 "supervised_token_ids": active, "supervised_token_pieces": tokenizer.convert_ids_to_tokens(active),
                                  "bare_prompt_tokens": len(bare), "generation_prompt_tokens": len(generation),
                                  "supervised_tokens": len(active), "supervised_text": tokenizer.decode(active),
                                  "prefilled_supervised_tokens": prefilled, "completion_mask": completion_mask,
@@ -559,6 +566,8 @@ def main():
     supervision.add_argument("--config", type=Path, required=True, help="Resolved SFT run configuration.")
     supervision.add_argument("--tokenizer", type=Path, required=True)
     supervision.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    supervision.add_argument("--examples-by-shape", action="store_true",
+                             help="Save one real collator example per exact expression shape rather than difficulty.")
     supervision.set_defaults(audit=audit_supervision)
 
     adapter = commands.add_parser("adapter", help="Measure effective LoRA weight deltas without loading base weights.")

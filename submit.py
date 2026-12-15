@@ -61,6 +61,8 @@ def main():
         or metadata.get("development", False)
     ):
         parser.error("The submission adapter must have completed GRPO outside smoke and development modes.")
+    if metadata.get("research_only") or config.get("research_only"):
+        parser.error("Research-only checkpoints are not eligible for competition submission.")
     if adapter.name == "best_adapter":
         best = metadata.get("stages", {}).get("grpo", {}).get("best_checkpoint")
         if not best:

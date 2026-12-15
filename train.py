@@ -14,7 +14,8 @@ from pathlib import Path
 from time import perf_counter
 
 from data import DATA_DIR, DEFAULT_PROMPT_TEMPLATE, load_split, split_development, training_dataset, validate_prompt_template
-from rewards import reward_functions, reward_weights
+from research_data import SUPERVISIONS, research_dataset
+from rewards import reward_functions
 
 
 DEFAULTS = {
@@ -24,6 +25,7 @@ DEFAULTS = {
     "prompt_template": DEFAULT_PROMPT_TEMPLATE,
     "eval_batch_size": 8,
     "train_eval_per_difficulty": 0,
+    "research_only": False,
     "lora": {
         "r": 8, "lora_alpha": 16, "lora_dropout": 0.0,
         "target_modules": ["q_proj", "v_proj"], "bias": "none", "rank_pattern": {}, "alpha_pattern": {},
@@ -35,6 +37,7 @@ DEFAULTS = {
         "lr_scheduler_type": "cosine", "logging_steps": 10,
         "gradient_checkpointing": False, "seed": None, "evaluate_epochs": [],
         "checkpoint_steps": None, "evaluate_checkpoints": True, "max_grad_norm": 1.0, "curriculum": None,
+        "supervision": "final", "derived_subproblems": False,
     },
     "grpo": {
         "learning_rate": 5e-6, "num_train_epochs": 1, "max_steps": -1,
@@ -47,6 +50,7 @@ DEFAULTS = {
         "steps_per_generation": None, "generation_batch_size": None,
         "reward": "baseline", "curriculum": None, "top_k": None, "epsilon_high": None,
         "checkpoint_steps": 40, "evaluate_checkpoints": True, "max_grad_norm": 1.0,
+        "process_weight": 0.25,
     },
 }
 MODES = {"base": (), "sft": ("sft",), "grpo": ("grpo",), "sft_grpo": ("sft", "grpo")}
@@ -69,6 +73,19 @@ def read_config(path, smoke):
     if not isinstance(config["prompt_template"], str):
         raise ValueError("prompt_template must be a string")
     validate_prompt_template(config["prompt_template"])
+    supervision = config["sft"]["supervision"]
+    derived = config["sft"]["derived_subproblems"]
+    if supervision not in SUPERVISIONS or type(derived) is not bool or type(config["research_only"]) is not bool:
+        raise ValueError("Invalid supervision, derived_subproblems, or research_only setting")
+    process = config["grpo"]["reward"] in {"process", "combined"}
+    if (supervision != "final" or derived or process) and not config["research_only"]:
+        raise ValueError("Structured supervision, subproblems, and process reward require research_only: true")
+    stages = MODES[config["mode"]]
+    if config["research_only"] and (
+        ("sft" in stages and config["sft"]["curriculum"] not in (None, "steps_ascending"))
+        or ("grpo" in stages and config["grpo"]["curriculum"] is not None)
+    ):
+        raise ValueError("Research data supports only the SFT steps_ascending curriculum")
     size = config["train_eval_per_difficulty"]
     if type(size) is not int or size < -1:
         raise ValueError("train_eval_per_difficulty must be -1 (all), 0 (off), or a positive integer")
@@ -132,6 +149,28 @@ def describe_lora(model, settings):
     return modules
 
 
+def grpo_reward_functions(config, reward, tokenizer, max_completion_length, process_weight):
+    if not config["research_only"]:
+        return reward_functions(reward)
+
+    from process_reward import PROCESS_STYLES, make_process_rewards
+    from rewards import correct_answer_rate, format_compliance_rate
+
+    style = config["sft"]["supervision"]
+    if style not in PROCESS_STYLES:
+        return reward_functions(reward)
+    process, combined = make_process_rewards(
+        style, eos_token_id=tokenizer.eos_token_id, max_completion_length=max_completion_length,
+        process_weight=process_weight,
+    )
+    objectives = {"binary": correct_answer_rate, "process": process, "combined": combined}
+    if reward not in objectives:
+        return reward_functions(reward)
+    primary = objectives[reward]
+    channels = (correct_answer_rate, format_compliance_rate, process, combined)
+    return [primary, *(channel for channel in channels if channel is not primary)]
+
+
 def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke, development,
               evaluate_checkpoint, evaluation_name, train_frame, resume=None):
     import torch
@@ -164,9 +203,25 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke, develop
     evaluation_epochs = settings.pop("evaluate_epochs", [])
     checkpoint_steps = settings.pop("checkpoint_steps")
     evaluate_checkpoints = settings.pop("evaluate_checkpoints")
-    dataset = training_dataset(data_dir, stage, config["prompt_template"],
-                               limit=12 if smoke else None, curriculum=curriculum, development=development)
+    process_weight = settings.pop("process_weight", None)
+    settings.pop("supervision", None)
+    settings.pop("derived_subproblems", None)
     stage_dir.mkdir(exist_ok=True)
+    if config["research_only"]:
+        from evaluate import MAX_NEW_TOKENS
+
+        if stage == "grpo" and settings["max_completion_length"] > MAX_NEW_TOKENS:
+            raise ValueError("Research rollout cap cannot exceed the 128-token generation budget")
+        dataset = research_dataset(
+            data_dir, stage, config["prompt_template"], development=development, limit=12 if smoke else None,
+            supervision=config["sft"]["supervision"], derived=config["sft"]["derived_subproblems"],
+            tokenizer=tokenizer, max_length=config["sft"]["max_length"], token_budget=MAX_NEW_TOKENS,
+            audit_path=stage_dir / "training_traces.json",
+            step_order_seed=settings["seed"] if curriculum == "steps_ascending" else None,
+        )
+    else:
+        dataset = training_dataset(data_dir, stage, config["prompt_template"],
+                                   limit=12 if smoke else None, curriculum=curriculum, development=development)
     history_path = stage_dir / "checkpoint_history.json"
     checkpoint_history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else []
     if resume:
@@ -249,17 +304,20 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke, develop
     if stage == "sft":
         args = SFTConfig(**common, **settings, completion_only_loss=True)
         trainer = SFTTrainer(**trainer_inputs, args=args)
+        trainer.steps_ascending = curriculum == "steps_ascending"
     else:
-        functions = reward_functions(reward)
+        functions = grpo_reward_functions(config, reward, tokenizer, settings["max_completion_length"], process_weight)
         diagnostics = rollout_group_rewards(settings["num_generations"], functions[0])
         args = GRPOConfig(**common, **settings,
-                          reward_weights=reward_weights(reward) + [0.0] * len(diagnostics),
+                          reward_weights=[1.0] + [0.0] * (len(functions) + len(diagnostics) - 1),
                           shuffle_dataset=curriculum in (None, "medium_focus", "hard_focus", "medium_hard_focus"),
                           use_vllm=False,
                           remove_unused_columns=False)
         if len(dataset) < args.generation_batch_size // args.num_generations:
             raise ValueError("GRPO needs at least one full generation batch of training prompts")
         trainer = GRPOTrainer(**trainer_inputs, args=args, reward_funcs=functions + diagnostics)
+        if config["research_only"]:
+            trainer.rollout_audit_path = stage_dir / "rollouts.jsonl"
     if trainer.model is not model:
         raise RuntimeError("Trainer unexpectedly replaced the existing adapter")
     count = check_trainable_parameters(model, expect_adapter=True)
@@ -270,6 +328,8 @@ def run_stage(stage, model, tokenizer, config, data_dir, run_dir, smoke, develop
     trainer.latest_gradient_norms = {}
     if resume:
         trainer.load_experiment_state(resume)
+        if stage == "grpo" and config["research_only"]:
+            trainer.trim_rollout_audit()
     started = trainer.stage_started = perf_counter()
     prior_state = TrainerState.load_from_json(str(resume / "trainer_state.json")) if resume else None
     if prior_state and prior_state.global_step >= prior_state.max_steps:
@@ -354,6 +414,8 @@ def main():
         if source_metadata is None:
             parser.error("Warm start requires a checkpoint with experiment metadata")
         prior = json.loads(source_metadata.read_text(encoding="utf-8"))
+        if (prior.get("research_only") or source_config.get("research_only")) and not config["research_only"]:
+            parser.error("A research-only checkpoint cannot initialize a competition run")
         if (
             prior.get("mode") != "sft" or prior.get("status") != "completed"
             or prior.get("smoke") or bool(prior.get("development")) != cli.dev
@@ -398,6 +460,7 @@ def main():
         "experiment_id": run_dir.name,
         "status": "running", "model": MODEL_ID, "mode": config["mode"], "smoke": cli.smoke,
         "development": cli.dev, "evaluation_split": evaluation_name,
+        "research_only": config["research_only"],
         "warm_start_adapter": str(source) if source else None,
         "grpo_completed": False, "stages": {}, "python": platform.python_version(),
         "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "CPU",

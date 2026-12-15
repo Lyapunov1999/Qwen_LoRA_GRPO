@@ -1,6 +1,7 @@
 """Measure rollout-group outcomes and adapter updates without changing training."""
 
 from collections import defaultdict
+import json
 from math import isfinite, sqrt
 from time import perf_counter
 
@@ -191,6 +192,15 @@ def tracked_trainers(sft_trainer, grpo_trainer):
             self.restore_trainer_state(state)
 
     class TrackedSFT(ExperimentState, sft_trainer):
+        steps_ascending = False
+
+        def _get_train_sampler(self, train_dataset=None):
+            if self.steps_ascending:
+                from torch.utils.data import SequentialSampler
+
+                return SequentialSampler(self.train_dataset if train_dataset is None else train_dataset)
+            return super()._get_train_sampler(train_dataset)
+
         def get_train_dataloader(self):
             from accelerate.data_loader import SeedableRandomSampler, get_sampler
 
@@ -218,6 +228,50 @@ def tracked_trainers(sft_trainer, grpo_trainer):
             return {**super().experiment_counters, "training_tokens_seen": self._total_train_tokens}
 
     class TrackedGRPO(ExperimentState, grpo_trainer):
+        rollout_audit_path = None
+
+        def trim_rollout_audit(self):
+            path = self.rollout_audit_path
+            if path is None or not path.is_file():
+                return
+            # An interrupted process may have logged later unfrozen rollouts.
+            # Retain only complete lines at or before the restored training state.
+            saved_batches = self.counters["rollout_batches"]
+            with path.open(encoding="utf-8") as handle:
+                kept = [
+                    line for line in handle if line.endswith("\n") and json.loads(line)["batch"] <= saved_batches
+                ]
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text("".join(kept), encoding="utf-8")
+            temporary.replace(path)
+
+        def write_rollout_audit(self, inputs, batch):
+            scores = {
+                name: list(self._logs["rewards"][name])
+                for name in ("correct_answer_rate", "process_reward", "combined_reward", "format_compliance_rate")
+                if name in self.reward_func_names
+            }
+            completions = list(self._logs["completion"])
+            advantages = list(self._logs["advantages"])
+            lengths = batch["completion_mask"].sum(dim=1).tolist()
+            no_eos = (batch["completion_ids"] != self.eos_token_id).all(dim=1).tolist()
+            samples = []
+            for index, (source, text, advantage, length, truncated) in enumerate(
+                zip(inputs, completions, advantages, lengths, no_eos, strict=True)
+            ):
+                examples = {key: source[key] for key in ("question_id", "expression", "difficulty", "answer")}
+                samples.append({
+                    **examples, "completion": text, "advantage": advantage, "completion_tokens": length,
+                    "truncated": truncated,
+                    **{name: values[index] for name, values in scores.items()},
+                })
+            with self.rollout_audit_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "batch": self.counters["rollout_batches"], "optimizer_step": self.state.global_step + 1,
+                    "group_size": self.num_generations, "generated_tokens": int(batch["num_items_in_batch"].item()),
+                    "samples": samples,
+                }, ensure_ascii=False) + "\n")
+
         def _get_train_sampler(self, dataset=None):
             sampler = super()._get_train_sampler(dataset)
             if sampler.shuffle:
@@ -252,6 +306,8 @@ def tracked_trainers(sft_trainer, grpo_trainer):
                     ("mixed_correctness_group_rate", "mixed_correctness_groups"),
                 ):
                     self.counters[counter] += round(groups * metrics[f"rewards/{key}/mean"][-1])
+                if self.rollout_audit_path is not None:
+                    self.write_rollout_audit(inputs, batch)
             return batch
 
         def _prepare_inputs(self, *args, **kwargs):

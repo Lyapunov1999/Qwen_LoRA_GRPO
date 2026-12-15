@@ -3,9 +3,9 @@
 import argparse
 import csv
 import json
-from math import isfinite
+from math import ceil, isfinite, sqrt
 from pathlib import Path
-from statistics import fmean, variance
+from statistics import fmean, median, variance
 from time import perf_counter
 
 from data import (
@@ -13,6 +13,9 @@ from data import (
     split_development,
 )
 from evaluate import MAX_NEW_TOKENS, generate_predictions, read_adapter_run_config
+from process_reward import (
+    DEFAULT_FORMAT_WEIGHT, DEFAULT_PROCESS_WEIGHT, PROCESS_STYLES, score_components, validate_reward_weights,
+)
 from rewards import baseline_reward, correct_answer_rate
 
 
@@ -97,7 +100,10 @@ def informative_probability(p, size):
     return 1 - p**size - (1 - p)**size
 
 
-def score_rollouts(questions, rollouts, temperature, top_p, group_sizes):
+def score_rollouts(
+    questions, rollouts, temperature, top_p, group_sizes, *,
+    process_style=None, process_weight=DEFAULT_PROCESS_WEIGHT, format_weight=DEFAULT_FORMAT_WEIGHT,
+):
     """Score paired prefixes under the exact project baseline and binary reward functions."""
     samples, groups = [], []
     sampled_size = len(rollouts[0])
@@ -106,6 +112,17 @@ def score_rollouts(questions, rollouts, temperature, top_p, group_sizes):
         reference = [question.answer] * sampled_size
         baseline = baseline_reward(completions, reference)
         binary = correct_answer_rate(completions, reference)
+        process = combined = None
+        if process_style:
+            components = [
+                score_components(
+                    text, question.expression, question.answer, process_style,
+                    difficulty=question.difficulty, truncated=cut_off,
+                )
+                for text, cut_off in zip(completions, truncated, strict=True)
+            ]
+            process = [value.process for value in components]
+            combined = [value.combined(process_weight, format_weight) for value in components]
         sampled_p = fmean(binary)
         answers = [parse_final_answer(text) for text in completions]
         question_fields = {
@@ -122,6 +139,12 @@ def score_rollouts(questions, rollouts, temperature, top_p, group_sizes):
                 "formatted": answer is not None, "correct": bool(binary[index]),
                 "baseline_reward": baseline[index], "binary_reward": binary[index],
             })
+            if process is not None:
+                samples[-1].update({
+                    "process_reward": process[index], "combined_reward": combined[index],
+                    "verified_process_steps": components[index].verified_steps,
+                    "expected_process_steps": components[index].expected_steps,
+                })
         for size in group_sizes:
             baseline_group = baseline[:size]
             binary_group = binary[:size]
@@ -149,10 +172,27 @@ def score_rollouts(questions, rollouts, temperature, top_p, group_sizes):
                     informative_probability(fmean(binary[size:]), size) if sampled_size > size else None
                 ),
             })
+            if process is not None:
+                process_group = process[:size]
+                combined_group = combined[:size]
+                process_informative = min(process_group) != max(process_group)
+                groups[-1].update({
+                    "process_mean_reward": fmean(process_group),
+                    "process_reward_variance": variance(process_group),
+                    "process_informative": process_informative,
+                    "combined_mean_reward": fmean(combined_group),
+                    "combined_reward_variance": variance(combined_group),
+                    "combined_informative": min(combined_group) != max(combined_group),
+                    "all_incorrect_with_process_signal": correct == 0 and process_informative,
+                    "mean_squared_process_reward": fmean(value**2 for value in process_group),
+                    "mean_process_outcome_product": fmean(
+                        value * outcome for value, outcome in zip(process_group, binary_group, strict=True)
+                    ),
+                })
     return samples, groups
 
 
-def summarize(groups, profile):
+def summarize(groups, profile, samples=None):
     results = []
     for size in sorted({row["group_size"] for row in groups}):
         for difficulty in ("overall", *DIFFICULTIES):
@@ -193,6 +233,54 @@ def summarize(groups, profile):
                 "iid_disjoint_informative_estimate": fmean(disjoint_estimates) if disjoint_estimates else None,
                 "profile_sampled_group_size": profile["sampled_group_size"],
             })
+            if samples is not None:
+                sample_subset = [
+                    row for row in samples
+                    if row["sample_index"] <= size and (difficulty == "overall" or row["difficulty"] == difficulty)
+                ]
+                lengths = sorted(row["completion_tokens"] for row in sample_subset)
+                successful = [row for row in sample_subset if row["correct"]]
+                results[-1].update({
+                    "median_completion_tokens": median(lengths),
+                    **{f"p{quantile}_completion_tokens": lengths[ceil(quantile / 100 * len(lengths)) - 1]
+                       for quantile in (90, 95, 99)},
+                    "mean_tokens_of_correct_completions": (
+                        fmean(row["generated_tokens"] for row in successful) if successful else None
+                    ),
+                    "generated_tokens_per_correct_completion": (
+                        sum(row["generated_tokens"] for row in sample_subset) / len(successful)
+                        if successful else None
+                    ),
+                })
+            if "process_informative" in subset[0]:
+                process_mean = fmean(row["process_mean_reward"] for row in subset)
+                outcome_mean = fmean(row["pass_at_1"] for row in subset)
+                process_variance = fmean(row["mean_squared_process_reward"] for row in subset) - process_mean**2
+                outcome_variance = outcome_mean * (1 - outcome_mean)
+                correlation = None
+                if process_variance > 1e-15 and outcome_variance > 0:
+                    covariance = fmean(row["mean_process_outcome_product"] for row in subset) - process_mean * outcome_mean
+                    correlation = covariance / sqrt(process_variance * outcome_variance)
+                all_incorrect = sum(row["all_incorrect"] for row in subset)
+                all_incorrect_signal = sum(row["all_incorrect_with_process_signal"] for row in subset)
+                results[-1].update({
+                    "process_outcome_pearson": correlation,
+                    "all_incorrect_with_process_signal_groups": all_incorrect_signal,
+                    "all_incorrect_with_process_signal_rate": (
+                        all_incorrect_signal / all_incorrect if all_incorrect else None
+                    ),
+                })
+                for reward in ("process", "combined"):
+                    informative = sum(row[f"{reward}_informative"] for row in subset)
+                    results[-1].update({
+                        f"{reward}_mean_reward": fmean(row[f"{reward}_mean_reward"] for row in subset),
+                        f"{reward}_mean_within_group_reward_variance": fmean(
+                            row[f"{reward}_reward_variance"] for row in subset
+                        ),
+                        f"{reward}_informative_groups": informative,
+                        f"{reward}_informative_group_rate": informative / len(subset),
+                        f"{reward}_zero_advantage_group_rate": 1 - informative / len(subset),
+                    })
     return results
 
 
@@ -236,6 +324,10 @@ def main():
     )
     parser.add_argument("--independent-groups", action="store_true",
                         help="Sample and profile each group size separately instead of scoring paired prefixes.")
+    parser.add_argument("--process-style", choices=PROCESS_STYLES,
+                        help="Research only: score verified process prefixes and combined rewards on train-CSV prompts.")
+    parser.add_argument("--process-weight", type=float, default=DEFAULT_PROCESS_WEIGHT)
+    parser.add_argument("--format-weight", type=float, default=DEFAULT_FORMAT_WEIGHT)
     args = parser.parse_args()
 
     group_sizes = sorted(set(args.group_sizes))
@@ -250,6 +342,10 @@ def main():
         parser.error("Seed must be in [0, 2**32).")
     if args.out_dir.exists():
         parser.error("Choose a new output directory.")
+    try:
+        validate_reward_weights(args.process_weight, args.format_weight)
+    except ValueError as error:
+        parser.error(str(error))
 
     frame = load_split(args.data_dir, "train")
     split = "optimization" if args.exclude_dev else args.split
@@ -299,11 +395,12 @@ def main():
                 stratum["sampling_seed"] = sampling_seed
             samples, groups = score_rollouts(
                 questions, rollouts, temperature, top_p, [size] if args.independent_groups else group_sizes,
+                process_style=args.process_style, process_weight=args.process_weight, format_weight=args.format_weight,
             )
             all_samples.extend(samples)
             all_groups.extend(groups)
             profiles.extend(strata_profiles)
-            summaries.extend(summarize(groups, profile))
+            summaries.extend(summarize(groups, profile, samples))
             print(f"T={temperature:g}, p={top_p:g}, sampled G={size}: {profile['completions']} completions in "
                   f"{profile['generation_seconds']:.1f}s", flush=True)
 
@@ -336,7 +433,15 @@ def main():
                       "without violating conditional independence. The estimates are not an independence test.",
         "performance": "Measured for real sampled groups, not their prefixes; includes tokenization and decoding. "
                        "Generated tokens include EOS; decode slots additionally include padding after EOS.",
+        "token_quantiles": "Nearest-rank percentiles of visible completion tokens; per-correct cost includes EOS.",
     }
+    if args.process_style:
+        metadata["process_probe"] = {
+            "research_only": True, "style": args.process_style,
+            "process_weight": args.process_weight, "format_weight": args.format_weight,
+            "all_incorrect_signal_denominator": "Groups with no correct final answer.",
+            "process_outcome_pearson": "Sample-level Pearson correlation within a displayed stratum and group size.",
+        }
     if len({top_p for _, top_p in sampling}) == 1:
         metadata["top_p"] = sampling[0][1]
     args.out_dir.mkdir(parents=True)

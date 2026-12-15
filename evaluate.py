@@ -72,14 +72,16 @@ def generate_predictions(model, tokenizer, frame, *, prompt_template=None, batch
                 sequences = model.generate(**inputs, generation_config=generation)
                 prompt_width = inputs["input_ids"].shape[1]
                 completion_ids = []
+                truncated = []
                 for token_ids in sequences[:, prompt_width:].tolist():
                     length = next((i for i, token in enumerate(token_ids) if token in stop_ids), len(token_ids))
                     completion_ids.append(token_ids[:length])
+                    truncated.append(length == MAX_NEW_TOKENS)
                 completions = tokenizer.batch_decode(
                     completion_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
                 )
-                for token_ids, completion in zip(completion_ids, completions, strict=True):
-                    predictions.append((completion, parse_final_answer(completion), len(token_ids)))
+                for token_ids, completion, cut_off in zip(completion_ids, completions, truncated, strict=True):
+                    predictions.append((completion, parse_final_answer(completion), len(token_ids), cut_off))
         if model.device.type == "cuda":
             torch.cuda.synchronize(model.device)
         duration = perf_counter() - started
@@ -88,11 +90,12 @@ def generate_predictions(model, tokenizer, frame, *, prompt_template=None, batch
         tokenizer.padding_side = previous_padding_side
 
     results = frame.reset_index(drop=True).copy()
-    completions, answers, lengths = zip(*predictions, strict=True)
+    completions, answers, lengths, truncated = zip(*predictions, strict=True)
     results["completion"] = completions
     # An outlandishly large integer is still a syntactically valid answer; don't round it to a float.
     results["parsed_answer"] = pd.Series(answers, dtype=object)
     results["completion_tokens"] = lengths
+    results["truncated"] = truncated
     if "answer" in results:
         results["correct"] = [actual == expected for actual, expected in zip(answers, results["answer"], strict=True)]
     return results, duration
@@ -107,6 +110,8 @@ def evaluate_model(model, tokenizer, frame, *, output_dir, prompt_template=None,
     )
     accuracy_by_difficulty = results.groupby("difficulty")["correct"].mean()
     invalid = int(results["parsed_answer"].isna().sum())
+    tokens = results["completion_tokens"]
+    correct = int(results["correct"].sum())
     metrics = {
         "examples": len(results),
         "accuracy": float(results["correct"].mean()),
@@ -115,7 +120,10 @@ def evaluate_model(model, tokenizer, frame, *, output_dir, prompt_template=None,
             for name in DIFFICULTIES
         },
         "format_compliance_rate": 1 - invalid / len(results),
-        "average_completion_tokens": float(results["completion_tokens"].mean()),
+        "average_completion_tokens": float(tokens.mean()),
+        "completion_token_quantiles": {f"p{p}": float(tokens.quantile(p / 100)) for p in (50, 90, 95, 99)},
+        "truncation_rate": float(results["truncated"].mean()),
+        "completion_tokens_per_correct": float(tokens.sum()) / correct if correct else None,
         "invalid_predictions": invalid,
         "inference_seconds": duration,
     }
