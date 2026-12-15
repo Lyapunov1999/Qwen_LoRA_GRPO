@@ -1,0 +1,12 @@
+# Starter settings supplied in the project brief; other defaults are in train.py.
+mode: grpo
+lora:
+  r: 8
+  lora_alpha: 16
+  lora_dropout: 0.0
+  target_modules: [q_proj, v_proj]
+  bias: none
+grpo:
+  num_generations: 4
+  max_completion_length: 64
+  reward: baseline

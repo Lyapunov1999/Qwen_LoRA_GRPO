@@ -1,0 +1,3 @@
+mode: sft
+sft:
+  num_train_epochs: 1

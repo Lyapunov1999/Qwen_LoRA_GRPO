@@ -1,0 +1,11 @@
+# Python 3.12. On CUDA, install the PyTorch cu128 wheel first (see README).
+torch==2.11.0
+transformers==4.56.2
+peft==0.17.1
+trl==0.22.2
+datasets==4.1.1
+accelerate==1.10.1
+pandas==2.3.2
+matplotlib==3.10.6
+PyYAML==6.0.2
+psutil==7.1.3

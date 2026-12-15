@@ -1,0 +1,6 @@
+# Same 540,672 parameters as the rank-8 q/v baseline.
+mode: grpo
+lora:
+  r: 4
+  lora_alpha: 8
+  target_modules: [q_proj, k_proj, v_proj, o_proj]

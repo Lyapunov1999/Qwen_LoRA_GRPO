@@ -1,0 +1,4 @@
+# Compare with baseline.yaml and sft_grpo.yaml (0, 1, or 3 SFT epochs).
+mode: sft_grpo
+sft:
+  num_train_epochs: 3
